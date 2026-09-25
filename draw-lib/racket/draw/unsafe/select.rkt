@@ -6,7 +6,8 @@
 ;; (checked at compile time). Modules that require the selector therefore do not need
 ;; recompiling when the backend changes; see "skia-config.rkt" for how it is chosen.
 (require (for-syntax racket/base
-                     racket/struct-info)
+                     racket/struct-info
+                     compiler/cm-accomplice)
          racket/runtime-path
          "skia-config.rkt")
 
@@ -15,9 +16,10 @@
 
 ;; (define-backend-selector native-path skia-path
 ;;   [struct-name constructor predicate (accessor ...) (mutator ...)] ...)
-;; The module paths are relative strings; the enclosing module must also
-;;   (require (for-label (only-in native-path) (only-in skia-path)))
-;; so that both are declared at compile time and recorded as dependencies.
+;; The module paths are relative strings. Both modules are declared (not instantiated) at
+;; compile time to read their exports, and registered with the compilation manager as
+;; dependencies; the compiled selector does not require either one, so at run time only
+;; the chosen implementation needs to exist.
 (define-syntax (define-backend-selector stx)
   (syntax-case stx ()
     [(_ native-path skia-path [sname ctor pred (acc ...) (mut ...)] ...)
@@ -25,8 +27,8 @@
             [dir (let-values ([(base name dir?) (split-path src)]) base)]
             [resolve (lambda (rel)
                        (define p (simplify-path (build-path dir (syntax-e rel))))
-                       ;; make sure it is declared (a for-label require normally did that)
                        ((current-module-name-resolver) p #f #f #t)
+                       (register-external-module p)
                        p)]
             [exports (lambda (p)
                        (define-values (vars stxs) (module->exports p))

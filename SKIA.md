@@ -40,7 +40,10 @@ are now tiny selector modules. The original bodies moved, unmodified, to `*-nati
   error lists any difference), and defines each export from a `dynamic-require` of the chosen
   implementation (via `define-runtime-module-path-index`). Struct names used with
   `struct-out` (`cairo_matrix_t`, `PangoItem`, ...) get struct-info over the selected
-  constructors and accessors. The unselected implementation is never instantiated.
+  constructors and accessors. Both implementations are declared only at compile time and
+  recorded as dependencies with `register-external-module`; the compiled selector requires
+  neither, so at run time the unselected implementation is not loaded and need not even exist
+  (verified by deleting the `*-native.rkt` files and their `.zo`s and running under Skia).
 * `unsafe/skia.rkt` — the FFI subset of the SkiaSharp C API that the shim needs.
 * `unsafe/cairo-skia.rkt` — the Cairo API over Skia:
   * `cairo_t`, surfaces, patterns and font options are Racket structs that are also
@@ -119,7 +122,11 @@ and emoji render; only characters no font covers count as unknown glyphs.
 Metrics follow Pango 1.42's CoreText backend (the Pango in Racket 9.3's Mac build): advances,
 ascent and descent are not rounded (racket/draw rounds widths itself for `'aligned` hinting),
 and the ascent/descent of `pango_font_get_metrics` are divided by the context's vertical
-scale, which racket/draw compensates for.
+scale, which racket/draw's `get-font-metric` compensates for. That compensation depends on the
+platform and on `pango_version`: the shim reports 1.42 on Mac OS and iOS (verified, including
+`dc.rkt`'s backing-scale test) and 1.50.10 elsewhere, where it also scales
+`approximate_char_width` by the context's horizontal scale as newer Pango does (not verified
+on Linux yet).
 
 ## Limits
 
@@ -137,6 +144,8 @@ scale, which racket/draw compensates for.
 * `cairo_copy_clip_rectangle_list` reports "not representable" (status -1), like the
   binding's fallback for old Cairos; `cairo_show_glyphs` (Cairo's toy text API, unused by
   racket/draw) draws nothing.
+* `cairo_push_group`/`cairo_pop_group` are implemented (offscreen surfaces; the popped
+  pattern's matrix is the CTM, as in Cairo) but racket/draw itself does not use them.
 * Unbounded Cairo operators (IN, OUT, DEST_IN, DEST_ATOP) are applied with Skia's bounded
   semantics except for masks with SOURCE/CLEAR; SATURATE is approximated by ADD.
 * Recording-surface ink extents use path/stroke bounds and, for text, advance boxes.
@@ -253,7 +262,12 @@ git rebase upstream/master    # or the tag of the Racket release being tracked
 
 * A `bitmap%`'s pixels are the surface's memory: `(send bm get-handle)` is the surface,
   `cairo_image_surface_get_data*`/`_stride` give premultiplied BGRA for presenting it.
+* `PLT_DRAW_BACKEND=skia` together with the existing Cocoa/GTK/Win32 racket/gui platforms
+  works only for headless drawing: their window code creates Quartz/Xlib/Win32 Cairo surfaces
+  (`cairo_quartz_surface_create_for_cg_context`, `cairo_xlib_surface_create`, ...), which
+  the Skia backend does not provide (they raise `exn:fail:unsupported`). On-screen drawing with
+  the Skia racket/draw needs racket/gui's `wx/skia` platform.
 * The implementation modules are reached by `dynamic-require` through runtime module paths.
   An iOS build that flattens or prunes modules must keep `unsafe/{cairo,pango,png,jpeg}-skia.rkt`
-  (and `skia.rkt`, `skia-config.rkt`, `fonts/`); the `*-native.rkt` modules are never
-  instantiated there and can be dropped.
+  (and `skia.rkt`, `skia-config.rkt`, `select.rkt`, `fonts/`); the `*-native.rkt` modules are
+  not needed at run time and can be dropped (verified).

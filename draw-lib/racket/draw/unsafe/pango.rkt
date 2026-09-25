@@ -2,9 +2,7 @@
 ;; Selects the Pango binding at run time: "pango-native.rkt" (libpango) or
 ;; "pango-skia.rkt" (Skia); see "skia-config.rkt". Both export the same names.
 (require "select.rkt"
-         (for-syntax racket/base)
-         (for-label (only-in "pango-native.rkt")
-                    (only-in "pango-skia.rkt")))
+         (for-syntax racket/base))
 
 (define-backend-selector "pango-native.rkt" "pango-skia.rkt"
   [PangoItem make-PangoItem PangoItem?

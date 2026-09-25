@@ -131,7 +131,10 @@
 (define g_free ((deallocator) (lambda (p) (void))))
 (provide g_object_unref g_free)
 
-(define/p (pango_version) 14200)
+;; racket/draw's `get-font-metric` compensates for version-specific Pango behavior; report
+;; the version whose behavior this module imitates: 1.42 (CoreText) on Mac OS and iOS, and
+;; >= 1.50.3 elsewhere (width scaled by the context's x scale, height divided by its y scale).
+(define/p (pango_version) (if (eq? (system-type) 'macosx) 14200 15010))
 
 ;; ------------------------------------------------------------------------
 ;; Typefaces
@@ -582,11 +585,19 @@
 ;; A font as returned by pango_font_map_load_font remembers the context's vertical scale:
 ;; like Pango (1.42 on Mac OS, >= 1.50.3 elsewhere) its metrics' ascent and descent are
 ;; divided by that scale, which racket/draw's `get-font-metric` compensates for.
-(struct loaded-font (ptr pf y-scale) #:property prop:cpointer 0)
+(struct loaded-font (ptr pf x-scale y-scale) #:property prop:cpointer 0)
 
 (define/p (pango_font_map_load_font fm c d)
+  (define m (context-matrix c))
   (loaded-font (make-handle 'PangoFont) (desc->pfont c d)
-               (if (eq? (system-type) 'windows) 1.0 (matrix-y-scale (context-matrix c)))))
+               (case (system-type)
+                 [(macosx windows) 1.0]
+                 [else (matrix-x-scale m)])
+               (if (eq? (system-type) 'windows) 1.0 (matrix-y-scale m))))
+
+(define (matrix-x-scale m)
+  (let ([s (sqrt (+ (* (vector-ref m 0) (vector-ref m 0)) (* (vector-ref m 1) (vector-ref m 1))))])
+    (if (zero? s) 1.0 s)))
 
 ;; ------------------------------------------------------------------------
 ;; Metrics and coverage
@@ -607,7 +618,8 @@
      (metrics (make-handle 'PangoFontMetrics)
               (inexact->exact (round (/ (* PANGO_SCALE (pfont-ascent pf)) ys)))
               (inexact->exact (round (/ (* PANGO_SCALE (pfont-descent pf)) ys)))
-              (inexact->exact (round (/ (* PANGO_SCALE w) (string-length sample-string))))))))
+              (inexact->exact (round (/ (* PANGO_SCALE w (if (loaded-font? f) (loaded-font-x-scale f) 1.0))
+                                        (string-length sample-string))))))))
 (provide pango_font_metrics_unref pango_font_get_metrics)
 (define/p (pango_font_metrics_get_approximate_char_width m) (metrics-width m))
 (define/p (pango_font_metrics_get_ascent m) (metrics-ascent m))

@@ -1600,6 +1600,8 @@
       (cairo_restore c)
       (loop)))
   (define p (new-pattern 'surface #:surface s))
+  ;; as in Cairo, the group pattern's matrix is the CTM, so that pattern space is device space
+  (set-pattern-matrix! p (cr-ctm c))
   (surface-release! s)
   p)
 

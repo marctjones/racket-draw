@@ -2,9 +2,7 @@
 ;; Selects the Cairo binding at run time: "cairo-native.rkt" (libcairo) or
 ;; "cairo-skia.rkt" (Skia); see "skia-config.rkt". Both export the same names.
 (require "select.rkt"
-         (for-syntax racket/base)
-         (for-label (only-in "cairo-native.rkt")
-                    (only-in "cairo-skia.rkt")))
+         (for-syntax racket/base))
 
 (define-backend-selector "cairo-native.rkt" "cairo-skia.rkt"
   [cairo_matrix_t make-cairo_matrix_t cairo_matrix_t?
