@@ -92,6 +92,7 @@ are now tiny selector modules. The original bodies moved, unmodified, to `*-nati
     their pixels, so racket/draw's CoreText emoji rendering works unchanged.
   * PNG streams (`cairo_image_surface_create_from_png_stream`,
     `cairo_surface_write_to_png_stream`) use Skia's codecs.
+  * GPU surfaces (kind `'gpu`, see below) wrap a Skia GPU render target made by a platform.
 * `unsafe/pango-skia.rkt` — the Pango API: font maps, families and faces (the platform font
   manager plus bundled fonts), font descriptions (`from_string`/`to_string` in Pango's
   syntax), contexts, attributes, single-line layouts, iterators and runs, metrics, coverage,
@@ -106,6 +107,49 @@ are now tiny selector modules. The original bodies moved, unmodified, to `*-nati
   read as black-and-white bitmaps and written by a small PNG writer (Skia cannot write 1-bit).
 * `fonts/` — Inter (Regular, Medium, SemiBold, Bold; SIL OFL 1.1, see `fonts/OFL.txt`), the
   last-resort face when no requested or alias family exists.
+
+### GPU surfaces (`unsafe/skia-gpu.rkt`)
+
+For platforms that show racket/draw drawing on screen (racket/gui's `wx/skia` windows on
+Metal, macOS and iOS), a cairo surface can wrap a Skia **GPU** (Ganesh) surface. The
+platform owns the device and makes the `GrDirectContext` (`make-metal-context` from an
+`id<MTLDevice>` and command queue, or an existing context such as the iOS host's);
+`make-gpu-bitmap` then gives a `bitmap%` subclass (an "alternate" bitmap like
+`quartz-bitmap%`) over a GPU render target. `bitmap%` itself never makes GPU surfaces: every
+bitmap a program creates stays a CPU raster, and so does everything that reads pixels.
+
+* Drawing (`make-dc`, every `cairo_*` drawing call, text) works on a GPU surface as on an image
+  surface; the canvas records GPU work, sent by `gpu-flush!` (the platform does it when it
+  presents a frame).
+* A CPU image drawn into a GPU surface (e.g. a canvas's backing bitmap composited into a
+  window) is uploaded when the work is flushed, so it is copied first; only the part inside the
+  clip is copied and uploaded (a typing repaint uploads a few lines, not the whole canvas).
+* A GPU surface drawn into a GPU surface of the same context is a texture snapshot (no copy
+  through the CPU); drawn into anything else (a CPU bitmap, a recording, PDF) it is **read
+  back**: `sk_surface_read_pixels` into a CPU copy that is cached until the surface is drawn to
+  again. So `get-argb-pixels`, `save-file` and drawing the bitmap into a CPU bitmap work (as for
+  any alternate bitmap, through `call-with-alt-bitmap`), at the cost of a readback;
+  `gpu-readback-stats` counts them (number, total ms, bytes). `cairo_image_surface_get_data*`
+  returns `#f` for a GPU surface, `cairo_image_surface_get_data` a read-back copy.
+* `call-with-gpu-bitmap-clip` limits drawing to a device rectangle for repainting part of a
+  retained GPU frame: Ganesh drops a clip that contains a draw's bounds, and its analytic
+  anti-aliasing of rounded-rectangle corners touches a pixel just outside those bounds, which
+  would be painted again on every partial repaint. The rectangle is installed as a clip Ganesh
+  cannot prove redundant (a second contour outside the surface), so it always applies it.
+  (A `saveLayer` bounded to the rectangle also stops it, but draws translated into the layer,
+  and the anti-aliasing of curves then differs slightly from a full repaint.)
+* The GPU entry points of libSkiaSharp are looked up optionally (`skia.rkt`): without them
+  `gpu-supported?` is `#f` and platforms stay on the CPU.
+* One context has one user at a time: Racket CS runs a place's threads on one OS thread, so
+  all use from one place is serialized; a platform must not use a context from two places.
+* Ganesh has GL, Vulkan and Direct3D back ends too; only Metal contexts are made here (Linux
+  and Windows would use `gr_direct_context_make_gl`/`_vulkan` — future work).
+
+Measured on an M5 (a 120×80 scene at scale 2: rectangles, a line, text, a bitmap): the GPU
+frame equals the CPU frame except in 2 of 153,600 bytes (> 40 levels apart). A 900×700
+(1800×1400 px) scene of 1500 rectangles with 1500 brushes costs about the same on the GPU as
+on the CPU (11.1 vs 11.3 ms per frame, the shim's per-call work dominates); 150 texts
+0.9 vs 1.1 ms.
 
 ### Fonts and families
 
@@ -206,7 +250,7 @@ Only these existing upstream files differ from upstream (`efefd7c`):
 `dc.rkt`, `bitmap.rkt`, `bitmap-dc.rkt`, `region.rkt`, `record-dc.rkt`, `dc-path.rkt`,
 `gradient.rkt`, `font.rkt`, `font-dir.rkt`, `emoji.rkt`, `brush.rkt`, `cairo-lib.rkt`,
 `glib.rkt`, `libs.rkt` and all other upstream files are unchanged. New files:
-`unsafe/{select,skia-config,skia,cairo-skia,pango-skia,png-skia,jpeg-skia}.rkt`, `fonts/*`,
+`unsafe/{select,skia-config,skia,cairo-skia,pango-skia,png-skia,jpeg-skia,skia-gpu}.rkt`, `fonts/*`,
 `draw-test/tests/racket/draw/skia-compare.rkt`, `draw-test/tests/racket/draw/skia-perf.rkt`,
 and this file.
 
@@ -425,6 +469,8 @@ git rebase upstream/master    # or the tag of the Racket release being tracked
 
 * A `bitmap%`'s pixels are the surface's memory: `(send bm get-handle)` is the surface,
   `cairo_image_surface_get_data*`/`_stride` give premultiplied BGRA for presenting it.
+* A host with a GPU can render its windows into GPU surfaces instead (`unsafe/skia-gpu.rkt`,
+  above) and blit them to the screen on the GPU; reading such a frame's pixels is a readback.
 * `PLT_DRAW_BACKEND=skia` together with the existing Cocoa/GTK/Win32 racket/gui platforms
   works only for headless drawing: their window code creates Quartz/Xlib/Win32 Cairo surfaces
   (`cairo_quartz_surface_create_for_cg_context`, `cairo_xlib_surface_create`, ...), which
@@ -432,5 +478,6 @@ git rebase upstream/master    # or the tag of the Racket release being tracked
   the Skia racket/draw needs racket/gui's `wx/skia` platform.
 * The implementation modules are reached by `dynamic-require` through runtime module paths.
   An iOS build that flattens or prunes modules must keep `unsafe/{cairo,pango,png,jpeg}-skia.rkt`
-  (and `skia.rkt`, `skia-config.rkt`, `select.rkt`, `fonts/`); the `*-native.rkt` modules are
+  (and `skia.rkt`, `skia-config.rkt`, `select.rkt`, `fonts/`, and `skia-gpu.rkt`, which a
+  platform reaches with `lazy-require`); the `*-native.rkt` modules are
   not needed at run time and can be dropped (verified).
