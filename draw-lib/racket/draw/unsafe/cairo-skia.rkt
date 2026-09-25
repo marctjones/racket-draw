@@ -1,0 +1,1799 @@
+#lang racket/base
+;; The Cairo API that racket/draw uses ("cairo-native.rkt"), implemented over Skia.
+;;
+;; The provided names, cpointer tags, C structs, enums and helpers are the same as in
+;; "cairo-native.rkt". Objects (cairo_t, surfaces, patterns, font options) are Racket
+;; structs that are also cpointers (prop:cpointer to a small tagged block), so
+;; `cpointer?`, `ptr-equal?` and `_cairo_t`-typed FFI arguments keep working.
+;;
+;; Model (as in Cairo):
+;;  * the current path lives in device space: points are transformed by the CTM when they
+;;    are appended; `cairo_copy_path` and the extents functions map back to user space;
+;;  * the gstate (CTM, source + the CTM at `cairo_set_source`, stroke parameters, fill rule,
+;;    operator, antialias, clip) is saved and restored by cairo_save/cairo_restore;
+;;  * the clip is a list of device-space paths; it is applied lazily to the target's Skia
+;;    canvas right before drawing (a canvas can be shared by several cairo_t's);
+;;  * fills draw the device path with an identity canvas matrix; strokes and text draw in
+;;    user space with the canvas matrix set to the CTM, so pens transform as in Cairo;
+;;  * image surfaces are raster Skia surfaces over malloc'd premultiplied BGRA memory, which
+;;    is exactly Cairo's native-endian ARGB32 on little-endian machines, so bitmap.rkt's
+;;    direct pixel access works unchanged.
+;; All entry points run in atomic mode when called from racket/draw; they must not block
+;; and should not raise for ordinary inputs.
+(require ffi/unsafe
+         ffi/unsafe/alloc
+         racket/flonum
+         racket/math
+         "skia.rkt"
+         "../private/utils.rkt")
+
+(provide _cairo_t
+         _cairo_surface_t
+         _cairo_pattern_t
+         _cairo_font_options_t)
+
+(define-syntax-rule (provide-protected id ...)
+  (provide (protect-out id ...)))
+
+(define-syntax-rule (define/pp (id . args) body ...)
+  (begin
+    (define (id . args) body ...)
+    (provide (protect-out id))))
+
+(define-syntax-rule (define/pp-wrapped id wrapper proc)
+  (begin
+    (define id (wrapper proc))
+    (provide (protect-out id))))
+
+;; ------------------------------------------------------------------------
+;; C types shared with the native binding
+
+(define _cairo_surface_t (_cpointer 'cairo_surface_t))
+(define _cairo_t (_cpointer 'cairo_t))
+(define _cairo_pattern_t (_cpointer 'cairo_pattern_t))
+(define _cairo_font_options_t (_cpointer/null 'cairo_font_options_t))
+
+(define-cstruct _cairo_matrix_t ([xx _double*]
+                                 [yx _double*]
+                                 [xy _double*]
+                                 [yy _double*]
+                                 [x0 _double*]
+                                 [y0 _double*])
+  #:malloc-mode 'atomic-interior)
+(provide (struct-out cairo_matrix_t))
+
+(define-cstruct _cairo_glyph_t ([index _long] [x _double*] [y _double*]))
+(provide make-cairo_glyph_t)
+
+(define cairo-lock-name #f)
+(provide cairo-lock-name)
+
+(define-cstruct _cairo_rectangle_t ([x _double]
+                                    [y _double]
+                                    [width _double]
+                                    [height _double]))
+(define-cstruct _cairo_rectangle_list_t ([status _int]
+                                         [rectangles _cairo_rectangle_t-pointer/null]
+                                         [num_rectangles _int]))
+(provide (struct-out cairo_rectangle_t) _cairo_rectangle_t
+         (struct-out cairo_rectangle_list_t))
+
+(define-cstruct _cairo_path_data_t_header ([type _int]
+                                           [length _int]))
+(define-cstruct _cairo_path_data_t_point ([x _double]
+                                          [y _double]))
+(define _cairo_path_data_t (_union
+                            _cairo_path_data_t_header
+                            _cairo_path_data_t_point))
+(define-cstruct _cairo_path_t ([status _int]
+                               [data _pointer]
+                               [num_data _int]))
+
+;; ------------------------------------------------------------------------
+;; Enums (same values as Cairo)
+
+(define-enum
+  0
+  CAIRO_OPERATOR_CLEAR
+  CAIRO_OPERATOR_SOURCE
+  CAIRO_OPERATOR_OVER
+  CAIRO_OPERATOR_IN
+  CAIRO_OPERATOR_OUT
+  CAIRO_OPERATOR_ATOP
+  CAIRO_OPERATOR_DEST
+  CAIRO_OPERATOR_DEST_OVER
+  CAIRO_OPERATOR_DEST_IN
+  CAIRO_OPERATOR_DEST_OUT
+  CAIRO_OPERATOR_DEST_ATOP
+  CAIRO_OPERATOR_XOR
+  CAIRO_OPERATOR_ADD
+  CAIRO_OPERATOR_SATURATE
+  CAIRO_OPERATOR_MULTIPLY
+  CAIRO_OPERATOR_SCREEN
+  CAIRO_OPERATOR_OVERLAY
+  CAIRO_OPERATOR_DARKEN
+  CAIRO_OPERATOR_LIGHTEN
+  CAIRO_OPERATOR_COLOR_DODGE
+  CAIRO_OPERATOR_COLOR_BURN
+  CAIRO_OPERATOR_HARD_LIGHT
+  CAIRO_OPERATOR_SOFT_LIGHT
+  CAIRO_OPERATOR_DIFFERENCE
+  CAIRO_OPERATOR_EXCLUSION
+  CAIRO_OPERATOR_HSL_HUE
+  CAIRO_OPERATOR_HSL_SATURATION
+  CAIRO_OPERATOR_HSL_COLOR
+  CAIRO_OPERATOR_HSL_LUMINOSITY)
+
+(define-enum 0 CAIRO_LINE_CAP_BUTT CAIRO_LINE_CAP_ROUND CAIRO_LINE_CAP_SQUARE)
+(define-enum 0 CAIRO_LINE_JOIN_MITER CAIRO_LINE_JOIN_ROUND CAIRO_LINE_JOIN_BEVEL)
+(define-enum 0 CAIRO_FILL_RULE_WINDING CAIRO_FILL_RULE_EVEN_ODD)
+(define-enum 0 CAIRO_ANTIALIAS_DEFAULT CAIRO_ANTIALIAS_NONE CAIRO_ANTIALIAS_GRAY CAIRO_ANTIALIAS_SUBPIXEL)
+(define-enum 0 CAIRO_FORMAT_ARGB32 CAIRO_FORMAT_RGB24 CAIRO_FORMAT_A8 CAIRO_FORMAT_A1)
+(define-enum 0 CAIRO_STATUS_SUCCESS)
+(define-enum 0 CAIRO_EXTEND_NONE CAIRO_EXTEND_REPEAT CAIRO_EXTEND_REFLECT CAIRO_EXTEND_PAD)
+(define-enum 0 CAIRO_HINT_METRICS_DEFAULT CAIRO_HINT_METRICS_OFF CAIRO_HINT_METRICS_ON)
+(define-enum 0 CAIRO_HINT_STYLE_DEFAULT CAIRO_HINT_STYLE_NONE CAIRO_HINT_STYLE_SLIGHT
+  CAIRO_HINT_STYLE_MEDIUM CAIRO_HINT_STYLE_FULL)
+(define-enum 0 CAIRO_PATTERN_TYPE_SOLID CAIRO_PATTERN_TYPE_SURFACE CAIRO_PATTERN_TYPE_LINEAR
+  CAIRO_PATTERN_TYPE_RADIAL)
+(define-enum 0 CAIRO_FILTER_FAST CAIRO_FILTER_GOOD CAIRO_FILTER_BEST CAIRO_FILTER_NEAREST
+  CAIRO_FILTER_BILINEAR CAIRO_FILTER_GAUSSIAN)
+(define/provide CAIRO_CONTENT_COLOR_ALPHA #x3000)
+(define CAIRO_CONTENT_COLOR #x1000)
+(define CAIRO_CONTENT_ALPHA #x2000)
+(define-enum 6 CAIRO_SURFACE_TYPE_QUARTZ)
+(define-enum 0 CAIRO_PATH_MOVE_TO CAIRO_PATH_LINE_TO CAIRO_PATH_CURVE_TO CAIRO_PATH_CLOSE_PATH)
+
+(define CAIRO_SURFACE_TYPE_IMAGE 0)
+(define CAIRO_SURFACE_TYPE_PDF 1)
+(define CAIRO_SURFACE_TYPE_RECORDING 16)
+
+;; ------------------------------------------------------------------------
+;; Small helpers
+
+(define-syntax-rule (fl x) (real->double-flonum x))
+
+(define (make-handle tag)
+  (define p (malloc 8 'atomic-interior))
+  (cpointer-push-tag! p tag)
+  p)
+
+(define (clamp01 v) (cond [(< v 0.0) 0.0] [(> v 1.0) 1.0] [else v]))
+
+(define (argb a r g b)
+  (bitwise-ior (arithmetic-shift (inexact->exact (round (* 255.0 (clamp01 a)))) 24)
+               (arithmetic-shift (inexact->exact (round (* 255.0 (clamp01 r)))) 16)
+               (arithmetic-shift (inexact->exact (round (* 255.0 (clamp01 g)))) 8)
+               (inexact->exact (round (* 255.0 (clamp01 b))))))
+
+;; Affine matrices as immutable flvectors-in-vectors: #(xx yx xy yy x0 y0)
+;; x' = xx*x + xy*y + x0 ; y' = yx*x + yy*y + y0
+(define identity-m (vector 1.0 0.0 0.0 1.0 0.0 0.0))
+
+(define (m-xx m) (vector-ref m 0))
+(define (m-yx m) (vector-ref m 1))
+(define (m-xy m) (vector-ref m 2))
+(define (m-yy m) (vector-ref m 3))
+(define (m-x0 m) (vector-ref m 4))
+(define (m-y0 m) (vector-ref m 5))
+
+;; a then b (cairo_matrix_multiply (result, a, b))
+(define (m-mul a b)
+  (vector (fl+ (fl* (m-xx a) (m-xx b)) (fl* (m-yx a) (m-xy b)))
+          (fl+ (fl* (m-xx a) (m-yx b)) (fl* (m-yx a) (m-yy b)))
+          (fl+ (fl* (m-xy a) (m-xx b)) (fl* (m-yy a) (m-xy b)))
+          (fl+ (fl* (m-xy a) (m-yx b)) (fl* (m-yy a) (m-yy b)))
+          (fl+ (fl+ (fl* (m-x0 a) (m-xx b)) (fl* (m-y0 a) (m-xy b))) (m-x0 b))
+          (fl+ (fl+ (fl* (m-x0 a) (m-yx b)) (fl* (m-y0 a) (m-yy b))) (m-y0 b))))
+
+(define (m-det m) (fl- (fl* (m-xx m) (m-yy m)) (fl* (m-yx m) (m-xy m))))
+
+(define (m-invert m)
+  (define d (m-det m))
+  (and (not (fl= d 0.0))
+       (not (nan? d))
+       (let ([xx (fl/ (m-yy m) d)]
+             [yx (fl/ (fl- 0.0 (m-yx m)) d)]
+             [xy (fl/ (fl- 0.0 (m-xy m)) d)]
+             [yy (fl/ (m-xx m) d)])
+         (vector xx yx xy yy
+                 (fl- 0.0 (fl+ (fl* xx (m-x0 m)) (fl* xy (m-y0 m))))
+                 (fl- 0.0 (fl+ (fl* yx (m-x0 m)) (fl* yy (m-y0 m))))))))
+
+(define (m-apply m x y)
+  (values (fl+ (fl+ (fl* (m-xx m) x) (fl* (m-xy m) y)) (m-x0 m))
+          (fl+ (fl+ (fl* (m-yx m) x) (fl* (m-yy m) y)) (m-y0 m))))
+
+(define (m-apply-dist m dx dy)
+  (values (fl+ (fl* (m-xx m) dx) (fl* (m-xy m) dy))
+          (fl+ (fl* (m-yx m) dx) (fl* (m-yy m) dy))))
+
+(define (m-translate tx ty) (vector 1.0 0.0 0.0 1.0 tx ty))
+(define (m-scale sx sy) (vector sx 0.0 0.0 sy 0.0 0.0))
+(define (m-rotate a) (let ([c (flcos a)] [s (flsin a)]) (vector c s (fl- 0.0 s) c 0.0 0.0)))
+
+(define (m-identity? m) (equal? m identity-m))
+
+(define (cm->m p)
+  (vector (fl (cairo_matrix_t-xx p)) (fl (cairo_matrix_t-yx p))
+          (fl (cairo_matrix_t-xy p)) (fl (cairo_matrix_t-yy p))
+          (fl (cairo_matrix_t-x0 p)) (fl (cairo_matrix_t-y0 p))))
+(define (m->cm! m p)
+  (set-cairo_matrix_t-xx! p (m-xx m))
+  (set-cairo_matrix_t-yx! p (m-yx m))
+  (set-cairo_matrix_t-xy! p (m-xy m))
+  (set-cairo_matrix_t-yy! p (m-yy m))
+  (set-cairo_matrix_t-x0! p (m-x0 m))
+  (set-cairo_matrix_t-y0! p (m-y0 m)))
+
+(define (m->sk m)
+  (make-sk_matrix (m-xx m) (m-xy m) (m-x0 m)
+                  (m-yx m) (m-yy m) (m-y0 m)
+                  0.0 0.0 1.0))
+
+(define (m->sk44 m)
+  (make-sk_matrix44 (m-xx m) (m-yx m) 0.0 0.0
+                    (m-xy m) (m-yy m) 0.0 0.0
+                    0.0 0.0 1.0 0.0
+                    (m-x0 m) (m-y0 m) 0.0 1.0))
+
+;; bounding box of a transformed rectangle
+(define (m-bbox m l t r b)
+  (define-values (x1 y1) (m-apply m l t))
+  (define-values (x2 y2) (m-apply m r t))
+  (define-values (x3 y3) (m-apply m l b))
+  (define-values (x4 y4) (m-apply m r b))
+  (values (min x1 x2 x3 x4) (min y1 y2 y3 y4) (max x1 x2 x3 x4) (max y1 y2 y3 y4)))
+
+(define (sk-rect l t r b) (make-sk_rect (fl l) (fl t) (fl r) (fl b)))
+
+;; ------------------------------------------------------------------------
+;; Surfaces
+
+(define UNBOUNDED 4194304.0)
+
+(struct surface (ptr
+                 kind            ; 'image 'recording 'pdf 'dead
+                 format          ; CAIRO_FORMAT_*
+                 width height stride
+                 [pixels #:mutable] ; malloc'd raw memory (image surfaces)
+                 [sk #:mutable]      ; sk_surface (image) or #f
+                 [canvas #:mutable]
+                 [base-count #:mutable]
+                 [applied-clip #:mutable] ; the clip list last installed on `canvas`
+                 [refcount #:mutable]
+                 [recorder #:mutable]     ; recording / pdf: sk_picture_recorder or document
+                 [ink #:mutable]          ; recording: #f, or (vector l t r b)
+                 extents                  ; recording: #f (unbounded) or (vector x y w h)
+                 [quartz? #:mutable]
+                 [cg #:mutable]
+                 [props #:mutable])       ; hash for rarely used state
+  #:property prop:cpointer 0)
+
+(define surface-registry (make-weak-hasheqv))
+
+(define (register-surface! s)
+  (hash-set! surface-registry (cast (surface-ptr s) _pointer _intptr) (make-weak-box s))
+  s)
+
+;; accepts a surface struct or a cpointer to one (e.g. from `cast`)
+(define (->surface v)
+  (cond
+    [(surface? v) v]
+    [(cpointer? v)
+     (define b (hash-ref surface-registry (cast v _pointer _intptr) #f))
+     (and b (weak-box-value b))]
+    [else #f]))
+
+(define (surface-bounded? s) (not (eq? (surface-kind s) 'recording)))
+
+(define (format-stride format w)
+  (cond
+    [(= format CAIRO_FORMAT_A8) (* 4 (quotient (+ w 3) 4))]
+    [(= format CAIRO_FORMAT_A1) (* 4 (quotient (+ w 31) 32))]
+    [else (* 4 w)]))
+
+(define (format->imageinfo format w h)
+  (cond
+    [(= format CAIRO_FORMAT_A8)
+     (make-sk_imageinfo #f w h SK_COLORTYPE_ALPHA8 SK_ALPHATYPE_PREMUL)]
+    [(= format CAIRO_FORMAT_RGB24)
+     (make-sk_imageinfo #f w h SK_COLORTYPE_BGRA8888 SK_ALPHATYPE_OPAQUE)]
+    [else
+     (make-sk_imageinfo #f w h SK_COLORTYPE_BGRA8888 SK_ALPHATYPE_PREMUL)]))
+
+(define (make-image-surface format w h #:quartz? [quartz? #f])
+  (let* ([format (if (= format CAIRO_FORMAT_A1) CAIRO_FORMAT_A8 format)]
+         [w (max 0 w)]
+         [h (max 0 h)]
+         [stride (format-stride format w)]
+         [size (max 4 (* stride h))]
+         [pixels (malloc size 'raw)])
+    (memset pixels 0 size)
+    (when (= format CAIRO_FORMAT_RGB24)
+      ;; opaque black, like Cairo's RGB24 with an 0xFF "unused" byte
+      (for ([i (in-range 3 size 4)]) (ptr-set! pixels _uint8 i 255)))
+    (define sk (and (positive? w) (positive? h)
+                    (sk_surface_new_raster_direct (format->imageinfo format w h) pixels stride #f #f #f)))
+    (define canvas (and sk (sk_surface_get_canvas sk)))
+    (register-surface!
+     (surface (make-handle 'cairo_surface_t) 'image format w h stride pixels sk canvas
+              (if canvas (sk_canvas_get_save_count canvas) 0)
+              '() 1 #f #f #f quartz? #f #f))))
+
+(define (make-recording-surface extents)
+  (define rec (sk_picture_recorder_new))
+  (define bounds (if extents
+                     (sk-rect (vector-ref extents 0) (vector-ref extents 1)
+                              (+ (vector-ref extents 0) (vector-ref extents 2))
+                              (+ (vector-ref extents 1) (vector-ref extents 3)))
+                     (sk-rect (- UNBOUNDED) (- UNBOUNDED) UNBOUNDED UNBOUNDED)))
+  (define canvas (sk_picture_recorder_begin_recording rec bounds))
+  (register-surface!
+   (surface (make-handle 'cairo_surface_t) 'recording CAIRO_FORMAT_ARGB32
+            (if extents (vector-ref extents 2) 0) (if extents (vector-ref extents 3) 0) 0
+            #f #f canvas (sk_canvas_get_save_count canvas) '() 1 rec #f extents #f #f #f)))
+
+(define (surface-prop s k [d #f]) (hash-ref (or (surface-props s) #hasheq()) k d))
+(define (surface-prop-set! s k v)
+  (unless (surface-props s) (set-surface-props! s (make-hasheq)))
+  (hash-set! (surface-props s) k v))
+
+(define (surface-reference! s)
+  (set-surface-refcount! s (add1 (surface-refcount s))))
+
+(define (surface-release! s)
+  (when (positive? (surface-refcount s))
+    (set-surface-refcount! s (sub1 (surface-refcount s)))
+    (when (zero? (surface-refcount s))
+      (free-surface! s))))
+
+(define (free-surface! s)
+  (case (surface-kind s)
+    [(image)
+     (release-cg! s)
+     (when (surface-sk s) (sk_surface_unref (surface-sk s)))
+     (when (surface-pixels s) (free (surface-pixels s)))]
+    [(recording)
+     (sk_picture_recorder_delete (surface-recorder s))]
+    [(pdf)
+     (pdf-finish! s)])
+  (set-surface-sk! s #f)
+  (set-surface-pixels! s #f)
+  (set-surface-canvas! s #f)
+  (set-surface-recorder! s #f))
+
+;; A recording surface's content as an sk_picture (caller unrefs). Recording continues on
+;; a fresh canvas that starts by replaying the picture.
+(define (recording-picture! s)
+  (define rec (surface-recorder s))
+  (define pic (sk_picture_recorder_end_recording rec))
+  (define ext (surface-extents s))
+  (define bounds (if ext
+                     (sk-rect (vector-ref ext 0) (vector-ref ext 1)
+                              (+ (vector-ref ext 0) (vector-ref ext 2))
+                              (+ (vector-ref ext 1) (vector-ref ext 3)))
+                     (sk-rect (- UNBOUNDED) (- UNBOUNDED) UNBOUNDED UNBOUNDED)))
+  (define canvas (sk_picture_recorder_begin_recording rec bounds))
+  (sk_canvas_draw_picture canvas pic #f #f)
+  (set-surface-canvas! s canvas)
+  (set-surface-base-count! s (sk_canvas_get_save_count canvas))
+  (set-surface-applied-clip! s (gensym)) ; force re-install of any clip
+  pic)
+
+;; An sk_image for an image surface. `copy?` makes a snapshot; otherwise the image
+;; shares the surface's pixels (valid only while the surface's memory is).
+(define (surface-image s copy?)
+  (define info (format->imageinfo (surface-format s) (surface-width s) (surface-height s)))
+  (cond
+    [copy? (sk_image_new_raster_copy info (surface-pixels s) (surface-stride s))]
+    [else
+     (define pm (sk_pixmap_new_with_params info (surface-pixels s) (surface-stride s)))
+     (begin0
+       (sk_image_new_raster pm #f #f)
+       (sk_pixmap_destructor pm))]))
+
+;; ------------------------------------------------------------------------
+;; Patterns
+
+(struct pattern (ptr
+                 kind            ; 'solid 'surface 'linear 'radial
+                 [refcount #:mutable]
+                 color           ; solid: (vector r g b a)
+                 surface         ; surface pattern
+                 geometry        ; linear: (vector x0 y0 x1 y1); radial: (vector cx0 cy0 r0 cx1 cy1 r1)
+                 [stops #:mutable]  ; reversed list of (vector offset r g b a)
+                 [matrix #:mutable]
+                 [extend #:mutable]
+                 [filter #:mutable])
+  #:property prop:cpointer 0)
+
+(define (new-pattern kind #:color [color #f] #:surface [s #f] #:geometry [g #f] #:extend [extend CAIRO_EXTEND_NONE])
+  (when s (surface-reference! s))
+  (pattern (make-handle 'cairo_pattern_t) kind 1 color s g '() identity-m extend CAIRO_FILTER_GOOD))
+
+(define (pattern-reference! p)
+  (set-pattern-refcount! p (add1 (pattern-refcount p))))
+
+(define (pattern-release! p)
+  (when (positive? (pattern-refcount p))
+    (set-pattern-refcount! p (sub1 (pattern-refcount p)))
+    (when (and (zero? (pattern-refcount p)) (pattern-surface p))
+      (surface-release! (pattern-surface p)))))
+
+(define black-pattern-color (vector 0.0 0.0 0.0 1.0))
+
+;; ------------------------------------------------------------------------
+;; Font options (only stored; used by the Pango shim)
+
+(struct font-options (ptr [antialias #:mutable] [hint-metrics #:mutable] [hint-style #:mutable])
+  #:property prop:cpointer 0)
+
+(define (new-font-options) (font-options (make-handle 'cairo_font_options_t)
+                                         CAIRO_ANTIALIAS_DEFAULT CAIRO_HINT_METRICS_DEFAULT
+                                         CAIRO_HINT_STYLE_DEFAULT))
+
+;; ------------------------------------------------------------------------
+;; Contexts
+
+(struct clip-item (path rule aa?))   ; path: device-space sk_path, finalized
+
+(struct gstate ([ctm #:mutable]
+                [source #:mutable]
+                [source-ctm #:mutable]
+                [line-width #:mutable]
+                [cap #:mutable]
+                [join #:mutable]
+                [miter #:mutable]
+                [dash #:mutable]          ; #f or vector of positive flonums
+                [dash-offset #:mutable]
+                [fill-rule #:mutable]
+                [op #:mutable]
+                [antialias #:mutable]
+                [clip #:mutable]          ; list of clip-item
+                [font-options #:mutable])
+  #:transparent)
+
+(define (copy-gstate g)
+  (pattern-reference! (gstate-source g))
+  (struct-copy gstate g))
+
+(struct cr (ptr
+            [target #:mutable]
+            [groups #:mutable]       ; list of (cons saved-target saves-depth)
+            [gs #:mutable]
+            [saves #:mutable]
+            path                     ; device-space sk_path
+            [has-cp? #:mutable]
+            [cp-x #:mutable] [cp-y #:mutable]       ; device space
+            [move-x #:mutable] [move-y #:mutable]   ; device space
+            [last-op #:mutable]      ; 'none 'move 'line 'curve 'close
+            [paint #:mutable]
+            [dead? #:mutable])
+  #:property prop:cpointer 0)
+
+(define (new-gstate)
+  (gstate identity-m (new-pattern 'solid #:color black-pattern-color) identity-m
+          2.0 CAIRO_LINE_CAP_BUTT CAIRO_LINE_JOIN_MITER 10.0 #f 0.0
+          CAIRO_FILL_RULE_WINDING CAIRO_OPERATOR_OVER CAIRO_ANTIALIAS_DEFAULT '() #f))
+
+(define (cr-ctm c) (gstate-ctm (cr-gs c)))
+
+(define (free-sk-path p) (sk_path_delete p))
+
+(define (make-sk-path/finalized)
+  (define p (sk_path_new))
+  (define box (vector p))
+  (register-finalizer box (lambda (b) (sk_path_delete (vector-ref b 0))))
+  (values p box))
+
+;; ------------------------------------------------------------------------
+;; Clip installation
+
+;; Makes the target's canvas carry exactly this context's clip; returns the canvas.
+(define (sync-canvas! c)
+  (define s (cr-target c))
+  (define canvas (surface-canvas s))
+  (when canvas
+    (define clip (gstate-clip (cr-gs c)))
+    (unless (eq? clip (surface-applied-clip s))
+      (sk_canvas_restore_to_count canvas (surface-base-count s))
+      (unless (null? clip)
+        (sk_canvas_save canvas)
+        (for ([ci (in-list (reverse clip))])
+          (sk_canvas_clip_path_with_operation canvas (vector-ref (clip-item-path ci) 0)
+                                              SK_CLIP_INTERSECT (clip-item-aa? ci))))
+      (set-surface-applied-clip! s clip)))
+  canvas)
+
+;; device-space bounds of the clip intersected with the surface: (values l t r b) or #f if empty
+(define (clip-device-bounds c)
+  (define s (cr-target c))
+  (define-values (l0 t0 r0 b0)
+    (if (and (surface-bounded? s) (eq? (surface-kind s) 'image))
+        (values 0.0 0.0 (fl (surface-width s)) (fl (surface-height s)))
+        (let ([e (surface-extents s)])
+          (if e
+              (values (fl (vector-ref e 0)) (fl (vector-ref e 1))
+                      (fl (+ (vector-ref e 0) (vector-ref e 2)))
+                      (fl (+ (vector-ref e 1) (vector-ref e 3))))
+              (if (eq? (surface-kind s) 'pdf)
+                  (values 0.0 0.0 (fl (surface-width s)) (fl (surface-height s)))
+                  (values (- UNBOUNDED) (- UNBOUNDED) UNBOUNDED UNBOUNDED))))))
+  (define r (make-sk_rect 0.0 0.0 0.0 0.0))
+  (let loop ([clip (gstate-clip (cr-gs c))] [l l0] [t t0] [rt r0] [b b0])
+    (cond
+      [(or (>= l rt) (>= t b)) #f]
+      [(null? clip) (values l t rt b)]
+      [else
+       (sk_path_compute_tight_bounds (vector-ref (clip-item-path (car clip)) 0) r)
+       (define inverse? #f)
+       (loop (cdr clip)
+             (max l (sk_rect-left r)) (max t (sk_rect-top r))
+             (min rt (sk_rect-right r)) (min b (sk_rect-bottom r)))])))
+
+;; ------------------------------------------------------------------------
+;; Ink tracking for recording surfaces
+
+(define (note-ink! c l t r b)
+  (define s (cr-target c))
+  (when (eq? (surface-kind s) 'recording)
+    (define-values (cl ct cr* cb)
+      (let ([v (call-with-values (lambda () (clip-device-bounds c)) list)])
+        (if (= (length v) 4) (apply values v) (values 0.0 0.0 0.0 0.0))))
+    (define l2 (max l cl))
+    (define t2 (max t ct))
+    (define r2 (min r cr*))
+    (define b2 (min b cb))
+    (when (and (< l2 r2) (< t2 b2))
+      (define-values (l3 t3 r3 b3)
+        (if (= (gstate-antialias (cr-gs c)) CAIRO_ANTIALIAS_NONE)
+            (values (flfloor l2) (flfloor t2) (flceiling r2) (flceiling b2))
+            (values l2 t2 r2 b2)))
+      (define ink (surface-ink s))
+      (set-surface-ink! s (if ink
+                              (vector (min l3 (vector-ref ink 0)) (min t3 (vector-ref ink 1))
+                                      (max r3 (vector-ref ink 2)) (max b3 (vector-ref ink 3)))
+                              (vector l3 t3 r3 b3))))))
+
+(define (recording-target? c) (eq? (surface-kind (cr-target c)) 'recording))
+
+;; ------------------------------------------------------------------------
+;; Paint setup
+
+(define (op->blend op)
+  (case op
+    [(0) SK_BLEND_CLEAR]
+    [(1) SK_BLEND_SRC]
+    [(2) SK_BLEND_SRCOVER]
+    [(3) SK_BLEND_SRCIN]
+    [(4) SK_BLEND_SRCOUT]
+    [(5) SK_BLEND_SRCATOP]
+    [(6) SK_BLEND_DST]
+    [(7) SK_BLEND_DSTOVER]
+    [(8) SK_BLEND_DSTIN]
+    [(9) SK_BLEND_DSTOUT]
+    [(10) SK_BLEND_DSTATOP]
+    [(11) SK_BLEND_XOR]
+    [(12) SK_BLEND_PLUS]
+    [(13) SK_BLEND_PLUS] ; saturate: approximate
+    [(14) SK_BLEND_MULTIPLY]
+    [(15) SK_BLEND_SCREEN]
+    [(16) SK_BLEND_OVERLAY]
+    [(17) SK_BLEND_DARKEN]
+    [(18) SK_BLEND_LIGHTEN]
+    [(19) SK_BLEND_COLORDODGE]
+    [(20) SK_BLEND_COLORBURN]
+    [(21) SK_BLEND_HARDLIGHT]
+    [(22) SK_BLEND_SOFTLIGHT]
+    [(23) SK_BLEND_DIFFERENCE]
+    [(24) SK_BLEND_EXCLUSION]
+    [(25) SK_BLEND_HUE]
+    [(26) SK_BLEND_SATURATION]
+    [(27) SK_BLEND_COLOR]
+    [(28) SK_BLEND_LUMINOSITY]
+    [else SK_BLEND_SRCOVER]))
+
+(define (extend->tile e)
+  (cond
+    [(= e CAIRO_EXTEND_REPEAT) SK_TILE_REPEAT]
+    [(= e CAIRO_EXTEND_REFLECT) SK_TILE_MIRROR]
+    [(= e CAIRO_EXTEND_PAD) SK_TILE_CLAMP]
+    [else SK_TILE_DECAL]))
+
+(define (filter->sampling f)
+  (if (or (= f CAIRO_FILTER_FAST) (= f CAIRO_FILTER_NEAREST))
+      nearest-sampling
+      linear-sampling))
+
+(define nearest-sampling (make-sk_sampling_options 0 #f 0.0 0.0 SK_FILTER_NEAREST 0))
+(define linear-sampling (make-sk_sampling_options 0 #f 0.0 0.0 SK_FILTER_LINEAR 0))
+
+;; must images share the source surface's memory? Not when the drawing is recorded
+;; (the recording would outlive the memory) or reads the surface it draws to.
+(define (need-image-copy? c s)
+  (or (eq? s (cr-target c))
+      (not (eq? (surface-kind (cr-target c)) 'image))))
+
+;; A new sk_shader (caller unrefs) for pattern `p` locked to `source-ctm`, to be used
+;; while the canvas matrix is `M`; #f if nothing should be drawn.
+(define (pattern->shader c p source-ctm M)
+  (define Pinv (or (m-invert (pattern-matrix p)) identity-m))
+  (define D (m-mul Pinv source-ctm))     ; pattern space -> device
+  (define Minv (or (m-invert M) identity-m))
+  (define local (m->sk (m-mul D Minv)))  ; pattern space -> canvas user space
+  (case (pattern-kind p)
+    [(solid)
+     (define col (pattern-color p))
+     (sk_shader_new_color (argb (vector-ref col 3) (vector-ref col 0) (vector-ref col 1) (vector-ref col 2)))]
+    [(surface)
+     (define s (pattern-surface p))
+     (define tile (extend->tile (pattern-extend p)))
+     (case (surface-kind s)
+       [(image)
+        (and (surface-pixels s)
+             (positive? (surface-width s))
+             (positive? (surface-height s))
+             (let ([img (surface-image s (need-image-copy? c s))])
+               (begin0
+                 (sk_image_make_shader img tile tile (filter->sampling (pattern-filter p)) local)
+                 (sk_image_unref img))))]
+       [(recording)
+        (define pic (recording-picture! s))
+        (define ext (surface-extents s))
+        (define ink (surface-ink s))
+        (define tile-rect (cond
+                            [ext (sk-rect (vector-ref ext 0) (vector-ref ext 1)
+                                          (+ (vector-ref ext 0) (vector-ref ext 2))
+                                          (+ (vector-ref ext 1) (vector-ref ext 3)))]
+                            [ink (sk-rect (vector-ref ink 0) (vector-ref ink 1)
+                                          (vector-ref ink 2) (vector-ref ink 3))]
+                            [else #f]))
+        (begin0
+          (and tile-rect
+               (sk_picture_make_shader pic SK_TILE_DECAL SK_TILE_DECAL
+                                       (if (= (pattern-filter p) CAIRO_FILTER_NEAREST) SK_FILTER_NEAREST SK_FILTER_LINEAR)
+                                       local tile-rect))
+          (sk_picture_unref pic))]
+       [else #f])]
+    [(linear radial)
+     (define stops (sort (reverse (pattern-stops p)) < #:key (lambda (v) (vector-ref v 0))))
+     (define n (length stops))
+     (cond
+       [(zero? n) #f]
+       [else
+        (define stops* (if (= n 1) (list (car stops) (car stops)) stops))
+        (define n* (length stops*))
+        (define colors (malloc (* 4 n*) 'atomic-interior))
+        (define poss (malloc (* 4 n*) 'atomic-interior))
+        (for ([st (in-list stops*)] [i (in-naturals)])
+          (ptr-set! colors _uint32 i (argb (vector-ref st 4) (vector-ref st 1) (vector-ref st 2) (vector-ref st 3)))
+          (ptr-set! poss _float i (if (= n 1) (fl i) (fl (vector-ref st 0)))))
+        (define tile (extend->tile (pattern-extend p)))
+        (define g (pattern-geometry p))
+        (if (eq? (pattern-kind p) 'linear)
+            (let ([pts (malloc (* 2 (ctype-sizeof _sk_point)) 'atomic-interior)])
+              (ptr-set! pts _float 0 (fl (vector-ref g 0)))
+              (ptr-set! pts _float 1 (fl (vector-ref g 1)))
+              (ptr-set! pts _float 2 (fl (vector-ref g 2)))
+              (ptr-set! pts _float 3 (fl (vector-ref g 3)))
+              (sk_shader_new_linear_gradient pts colors poss n* tile local))
+            (sk_shader_new_two_point_conical_gradient
+             (make-sk_point (fl (vector-ref g 0)) (fl (vector-ref g 1))) (fl (vector-ref g 2))
+             (make-sk_point (fl (vector-ref g 3)) (fl (vector-ref g 4))) (fl (vector-ref g 5))
+             colors poss n* tile local))])]
+    [else #f]))
+
+;; Configures the context's paint from the gstate for drawing with canvas matrix `M`.
+;; Returns #f when nothing should be drawn.
+(define (setup-paint! c M [alpha 1.0] #:mask [mask #f] #:mask-ctm [mask-ctm #f])
+  (define g (cr-gs c))
+  (define paint (cr-paint c))
+  (sk_paint_reset paint)
+  (sk_paint_set_antialias paint (not (= (gstate-antialias g) CAIRO_ANTIALIAS_NONE)))
+  (sk_paint_set_blendmode paint (op->blend (gstate-op g)))
+  (define src (gstate-source g))
+  (cond
+    [(and (eq? (pattern-kind src) 'solid) (not mask))
+     (define col (pattern-color src))
+     (sk_paint_set_color paint (argb (* alpha (vector-ref col 3))
+                                     (vector-ref col 0) (vector-ref col 1) (vector-ref col 2)))
+     paint]
+    [else
+     (define sh (pattern->shader c src (gstate-source-ctm g) M))
+     (cond
+       [(not sh) (and (memv (gstate-op g) (list CAIRO_OPERATOR_SOURCE CAIRO_OPERATOR_CLEAR))
+                      (begin (sk_paint_set_color paint 0) paint))]
+       [else
+        (define sh2
+          (if mask
+              (let ([msh (pattern->shader c mask mask-ctm M)])
+                (cond
+                  [msh (begin0
+                         (sk_shader_new_blend SK_BLEND_DSTIN sh msh)
+                         (sk_shader_unref msh)
+                         (sk_shader_unref sh))]
+                  [else (sk_shader_unref sh) #f]))
+              sh))
+        (and sh2
+             (begin
+               (sk_paint_set_shader paint sh2)
+               (sk_shader_unref sh2)
+               (sk_paint_set_color paint (argb alpha 0.0 0.0 0.0))
+               paint))])]))
+
+(define (set-canvas-matrix! canvas m)
+  (sk_canvas_set_matrix canvas (m->sk44 m)))
+
+;; ------------------------------------------------------------------------
+;; Path construction (device space)
+
+(define (reset-path! c)
+  (sk_path_rewind (cr-path c))
+  (set-cr-has-cp?! c #f)
+  (set-cr-last-op! c 'none))
+
+(define (dev-move-to! c x y)
+  (sk_path_move_to (cr-path c) x y)
+  (set-cr-has-cp?! c #t)
+  (set-cr-cp-x! c x) (set-cr-cp-y! c y)
+  (set-cr-move-x! c x) (set-cr-move-y! c y)
+  (set-cr-last-op! c 'move))
+
+(define (dev-line-to! c x y)
+  (cond
+    [(not (cr-has-cp? c)) (dev-move-to! c x y)]
+    [(and (not (eq? (cr-last-op c) 'move))
+          (fl= x (cr-cp-x c)) (fl= y (cr-cp-y c)))
+     ;; degenerate segment: Cairo drops it
+     (void)]
+    [else
+     (when (eq? (cr-last-op c) 'close) (sk_path_move_to (cr-path c) (cr-move-x c) (cr-move-y c)))
+     (sk_path_line_to (cr-path c) x y)
+     (set-cr-cp-x! c x) (set-cr-cp-y! c y)
+     (set-cr-last-op! c 'line)]))
+
+(define (dev-curve-to! c x1 y1 x2 y2 x3 y3)
+  (unless (cr-has-cp? c) (dev-move-to! c x1 y1))
+  (when (eq? (cr-last-op c) 'close) (sk_path_move_to (cr-path c) (cr-move-x c) (cr-move-y c)))
+  (sk_path_cubic_to (cr-path c) x1 y1 x2 y2 x3 y3)
+  (set-cr-cp-x! c x3) (set-cr-cp-y! c y3)
+  (set-cr-last-op! c 'curve))
+
+(define (dev-close! c)
+  (when (and (cr-has-cp? c) (not (memq (cr-last-op c) '(none close))))
+    (sk_path_close (cr-path c))
+    (set-cr-cp-x! c (cr-move-x c)) (set-cr-cp-y! c (cr-move-y c))
+    (set-cr-last-op! c 'close)))
+
+(define (user->dev c x y) (m-apply (cr-ctm c) (fl x) (fl y)))
+
+;; Appends an sk_path given in user space (only move/line/quad/conic/cubic/close) to the
+;; context's path, transforming it by the CTM. Used for glyph outlines.
+(define (append-user-sk-path! c p [dx 0.0] [dy 0.0])
+  (define m (m-mul (m-translate dx dy) (cr-ctm c)))
+  (define it (sk_path_create_rawiter p))
+  (define pts (malloc (* 4 (ctype-sizeof _sk_point)) 'atomic-interior))
+  (define (pt i) (m-apply m (fl (ptr-ref pts _float (* 2 i))) (fl (ptr-ref pts _float (add1 (* 2 i))))))
+  (let loop ()
+    (define v (sk_path_rawiter_next it pts))
+    (unless (= v SK_VERB_DONE)
+      (cond
+        [(= v SK_VERB_MOVE) (let-values ([(x y) (pt 0)]) (dev-move-to! c x y))]
+        [(= v SK_VERB_LINE) (let-values ([(x y) (pt 1)]) (dev-line-to! c x y))]
+        [(= v SK_VERB_QUAD)
+         (let-values ([(x0 y0) (pt 0)] [(x1 y1) (pt 1)] [(x2 y2) (pt 2)])
+           (dev-curve-to! c
+                          (fl+ x0 (fl* (/ 2.0 3.0) (fl- x1 x0))) (fl+ y0 (fl* (/ 2.0 3.0) (fl- y1 y0)))
+                          (fl+ x2 (fl* (/ 2.0 3.0) (fl- x1 x2))) (fl+ y2 (fl* (/ 2.0 3.0) (fl- y1 y2)))
+                          x2 y2))]
+        [(= v SK_VERB_CONIC)
+         ;; approximate the conic by a cubic with the conic's weight
+         (let-values ([(x0 y0) (pt 0)] [(x1 y1) (pt 1)] [(x2 y2) (pt 2)])
+           (define w (fl (sk_path_rawiter_conic_weight it)))
+           (define k (fl/ (fl* 4.0 w) (fl* 3.0 (fl+ 1.0 w))))
+           (dev-curve-to! c
+                          (fl+ x0 (fl* k (fl- x1 x0))) (fl+ y0 (fl* k (fl- y1 y0)))
+                          (fl+ x2 (fl* k (fl- x1 x2))) (fl+ y2 (fl* k (fl- y1 y2)))
+                          x2 y2))]
+        [(= v SK_VERB_CUBIC)
+         (let-values ([(x1 y1) (pt 1)] [(x2 y2) (pt 2)] [(x3 y3) (pt 3)])
+           (dev-curve-to! c x1 y1 x2 y2 x3 y3))]
+        [(= v SK_VERB_CLOSE) (dev-close! c)])
+      (loop)))
+  (sk_path_rawiter_destroy it))
+
+;; A new sk_path (caller deletes) with the current path mapped to user space by `inv`.
+(define (path-in-space c inv)
+  (define p (sk_path_clone (cr-path c)))
+  (unless (m-identity? inv) (sk_path_transform p (m->sk inv)))
+  p)
+
+;; ------------------------------------------------------------------------
+;; Drawing primitives
+
+(define (fill-rule->sk r) (if (= r CAIRO_FILL_RULE_EVEN_ODD) SK_FILL_EVENODD SK_FILL_WINDING))
+
+(define (do-fill c)
+  (define canvas (sync-canvas! c))
+  (when canvas
+    (define paint (setup-paint! c identity-m))
+    (when paint
+      (define p (cr-path c))
+      (sk_path_set_filltype p (fill-rule->sk (gstate-fill-rule (cr-gs c))))
+      (sk_canvas_draw_path canvas p paint)
+      (when (recording-target? c)
+        (define r (make-sk_rect 0.0 0.0 0.0 0.0))
+        (sk_path_compute_tight_bounds p r)
+        (note-ink! c (sk_rect-left r) (sk_rect-top r) (sk_rect-right r) (sk_rect-bottom r))))))
+
+(define (configure-stroke! paint g)
+  (sk_paint_set_style paint SK_PAINT_STROKE)
+  (sk_paint_set_stroke_width paint (fl (gstate-line-width g)))
+  (sk_paint_set_stroke_cap paint (gstate-cap g))
+  (sk_paint_set_stroke_join paint (gstate-join g))
+  (sk_paint_set_stroke_miter paint (fl (gstate-miter g)))
+  (define dash (gstate-dash g))
+  (when dash
+    (define v (if (odd? (vector-length dash)) (vector-append dash dash) dash))
+    (define arr (malloc (* 4 (vector-length v)) 'atomic-interior))
+    (for ([d (in-vector v)] [i (in-naturals)]) (ptr-set! arr _float i (fl d)))
+    (define pe (sk_path_effect_create_dash arr (vector-length v) (fl (gstate-dash-offset g))))
+    (when pe
+      (sk_paint_set_path_effect paint pe)
+      (sk_path_effect_unref pe))))
+
+(define (vector-append a b) (list->vector (append (vector->list a) (vector->list b))))
+
+;; stroke outline of the current path in user space (caller deletes), or #f
+(define (stroke-outline c)
+  (define g (cr-gs c))
+  (define inv (m-invert (gstate-ctm g)))
+  (and inv
+       (let ([user (path-in-space c inv)]
+             [paint (sk_paint_new)]
+             [out (sk_path_new)])
+         (sk_paint_set_antialias paint #t)
+         (configure-stroke! paint g)
+         (sk_paint_get_fill_path paint user out #f (m->sk (gstate-ctm g)))
+         (sk_paint_delete paint)
+         (sk_path_delete user)
+         out)))
+
+(define (do-stroke c)
+  (define g (cr-gs c))
+  (define canvas (sync-canvas! c))
+  (define ctm (gstate-ctm g))
+  (define inv (m-invert ctm))
+  (when (and canvas inv (positive? (gstate-line-width g)))
+    (define paint (setup-paint! c ctm))
+    (when paint
+      (configure-stroke! paint g)
+      (define user (path-in-space c inv))
+      (sk_canvas_save canvas)
+      (set-canvas-matrix! canvas ctm)
+      (sk_canvas_draw_path canvas user paint)
+      (sk_canvas_restore canvas)
+      (sk_path_delete user)
+      (when (recording-target? c)
+        (define out (stroke-outline c))
+        (when out
+          (define r (make-sk_rect 0.0 0.0 0.0 0.0))
+          (sk_path_compute_tight_bounds out r)
+          (sk_path_delete out)
+          (define-values (l t rt b) (m-bbox ctm (sk_rect-left r) (sk_rect-top r) (sk_rect-right r) (sk_rect-bottom r)))
+          (note-ink! c l t rt b))))))
+
+(define (do-paint c alpha #:mask [mask #f] #:mask-ctm [mask-ctm #f])
+  (define canvas (sync-canvas! c))
+  (when canvas
+    (define paint (setup-paint! c identity-m alpha #:mask mask #:mask-ctm mask-ctm))
+    (when paint
+      (sk_canvas_draw_paint canvas paint)
+      (when (recording-target? c)
+        (define src (gstate-source (cr-gs c)))
+        (cond
+          [(and (eq? (pattern-kind src) 'surface)
+                (= (pattern-extend src) CAIRO_EXTEND_NONE)
+                (not mask))
+           ;; bounded by the source surface
+           (define s (pattern-surface src))
+           (define-values (l t r b)
+             (cond
+               [(eq? (surface-kind s) 'recording)
+                (define ink (surface-ink s))
+                (if ink
+                    (values (vector-ref ink 0) (vector-ref ink 1) (vector-ref ink 2) (vector-ref ink 3))
+                    (values 0.0 0.0 0.0 0.0))]
+               [else (values 0.0 0.0 (fl (surface-width s)) (fl (surface-height s)))]))
+           (define D (m-mul (or (m-invert (pattern-matrix src)) identity-m) (gstate-source-ctm (cr-gs c))))
+           (define-values (l2 t2 r2 b2) (m-bbox D l t r b))
+           (note-ink! c l2 t2 r2 b2)]
+          [else (note-ink! c (- UNBOUNDED) (- UNBOUNDED) UNBOUNDED UNBOUNDED)])))))
+
+;; Draws with the canvas matrix set to the CTM: `proc` receives canvas and paint.
+;; Used by the Pango shim for glyphs. Returns #f if nothing can be drawn.
+(define (call-with-user-canvas c proc)
+  (define canvas (sync-canvas! c))
+  (define ctm (cr-ctm c))
+  (when (and canvas (m-invert ctm))
+    (define paint (setup-paint! c ctm))
+    (when paint
+      (sk_canvas_save canvas)
+      (set-canvas-matrix! canvas ctm)
+      (proc canvas paint)
+      (sk_canvas_restore canvas))))
+
+;; ------------------------------------------------------------------------
+;; Public API: contexts
+
+(define (cairo_version) 11800)
+(provide-protected cairo_version)
+
+(define (cairo_create* s-in)
+  (define s (->surface s-in))
+  (surface-reference! s)
+  (define paint (sk_paint_new))
+  (cr (make-handle 'cairo_t) s '() (new-gstate) '()
+      (sk_path_new) #f 0.0 0.0 0.0 0.0 'none paint #f))
+
+(define (cairo_destroy* c)
+  (unless (cr-dead? c)
+    (set-cr-dead?! c #t)
+    (let loop ()
+      (unless (null? (cr-saves c))
+        (cairo_restore c)
+        (loop)))
+    (let loop ()
+      (unless (null? (cr-groups c))
+        (define gp (cairo_pop_group c))
+        (pattern-release! gp)
+        (loop)))
+    (pattern-release! (gstate-source (cr-gs c)))
+    (define s (cr-target c))
+    ;; drop our clip from a shared canvas
+    (when (and (surface-canvas s) (not (null? (gstate-clip (cr-gs c))))
+               (eq? (surface-applied-clip s) (gstate-clip (cr-gs c))))
+      (sk_canvas_restore_to_count (surface-canvas s) (surface-base-count s))
+      (set-surface-applied-clip! s '()))
+    (surface-release! s)
+    (sk_path_delete (cr-path c))
+    (sk_paint_delete (cr-paint c))))
+
+(define cairo_destroy ((deallocator) cairo_destroy*))
+(define cairo_create ((allocator cairo_destroy) cairo_create*))
+(provide-protected cairo_destroy cairo_create)
+
+(define/pp (cairo_get_target c) (cr-target-base c))
+(define (cr-target-base c)
+  (if (null? (cr-groups c)) (cr-target c) (car (last (cr-groups c)))))
+(define (last l) (if (null? (cdr l)) (car l) (last (cdr l))))
+
+(define/pp (cairo_save c)
+  (set-cr-saves! c (cons (cr-gs c) (cr-saves c)))
+  (set-cr-gs! c (copy-gstate (cr-gs c))))
+
+(define/pp (cairo_restore c)
+  (unless (null? (cr-saves c))
+    (pattern-release! (gstate-source (cr-gs c)))
+    (set-cr-gs! c (car (cr-saves c)))
+    (set-cr-saves! c (cdr (cr-saves c)))))
+
+;; ------------------------------------------------------------------------
+;; Transformations
+
+(define (set-ctm! c m) (set-gstate-ctm! (cr-gs c) m))
+
+(define/pp (cairo_translate c tx ty) (set-ctm! c (m-mul (m-translate (fl tx) (fl ty)) (cr-ctm c))))
+(define/pp (cairo_scale c sx sy) (set-ctm! c (m-mul (m-scale (fl sx) (fl sy)) (cr-ctm c))))
+(define/pp (cairo_rotate c a) (set-ctm! c (m-mul (m-rotate (fl a)) (cr-ctm c))))
+(define/pp (cairo_transform c mp) (set-ctm! c (m-mul (cm->m mp) (cr-ctm c))))
+(define/pp (cairo_identity_matrix c) (set-ctm! c identity-m))
+(define/pp (cairo_get_matrix c mp) (m->cm! (cr-ctm c) mp))
+(define/pp (cairo_set_matrix c mp) (set-ctm! c (cm->m mp)))
+
+(define/pp (cairo_matrix_init_translate mp tx ty) (m->cm! (m-translate (fl tx) (fl ty)) mp))
+(define/pp (cairo_matrix_init mp xx yx xy yy x0 y0) (m->cm! (vector (fl xx) (fl yx) (fl xy) (fl yy) (fl x0) (fl y0)) mp))
+(define/pp (cairo_matrix_translate mp tx ty) (m->cm! (m-mul (m-translate (fl tx) (fl ty)) (cm->m mp)) mp))
+(define/pp (cairo_matrix_scale mp sx sy) (m->cm! (m-mul (m-scale (fl sx) (fl sy)) (cm->m mp)) mp))
+(define/pp (cairo_matrix_rotate mp a) (m->cm! (m-mul (m-rotate (fl a)) (cm->m mp)) mp))
+(define/pp (cairo_matrix_multiply r a b) (m->cm! (m-mul (cm->m a) (cm->m b)) r))
+
+;; ------------------------------------------------------------------------
+;; Sources and stroke parameters
+
+(define (set-source! c p)
+  (pattern-reference! p)
+  (define g (cr-gs c))
+  (pattern-release! (gstate-source g))
+  (set-gstate-source! g p)
+  (set-gstate-source-ctm! g (gstate-ctm g)))
+
+(define (set-source-color! c r g b a)
+  (define p (new-pattern 'solid #:color (vector (fl r) (fl g) (fl b) (fl a))))
+  (set-source! c p)
+  (pattern-release! p))
+
+(define/pp (cairo_set_source_rgb c r g b) (set-source-color! c r g b 1.0))
+(define/pp (cairo_set_source_rgba c r g b a) (set-source-color! c r g b a))
+(define/pp (cairo_set_source c p) (set-source! c p))
+(define/pp (cairo_get_source c) (gstate-source (cr-gs c)))
+(define/pp (cairo_set_source_surface c s x y)
+  (define p (new-pattern 'surface #:surface (->surface s)))
+  (set-pattern-matrix! p (m-translate (fl (- x)) (fl (- y))))
+  (set-source! c p)
+  (pattern-release! p))
+
+(define/pp (cairo_set_line_width c w) (set-gstate-line-width! (cr-gs c) (fl w)))
+(define/pp (cairo_set_line_cap c v) (set-gstate-cap! (cr-gs c) v))
+(define/pp (cairo_set_line_join c v) (set-gstate-join! (cr-gs c) v))
+(define/pp (cairo_set_dash c v offset)
+  (define g (cr-gs c))
+  (define total (for/sum ([d (in-vector v)]) d))
+  (cond
+    [(or (zero? (vector-length v)) (not (positive? total)))
+     (set-gstate-dash! g #f)]
+    [else
+     (set-gstate-dash! g (for/vector ([d (in-vector v)]) (fl (max d 0.0))))
+     (set-gstate-dash-offset! g (fl offset))]))
+(define/pp (cairo_set_antialias c v) (set-gstate-antialias! (cr-gs c) v))
+(define/pp (cairo_set_fill_rule c v) (set-gstate-fill-rule! (cr-gs c) v))
+(define/pp (cairo_get_operator c) (gstate-op (cr-gs c)))
+(define/pp (cairo_set_operator c v) (set-gstate-op! (cr-gs c) v))
+
+;; ------------------------------------------------------------------------
+;; Paths
+
+(define/pp (cairo_new_path c) (reset-path! c))
+
+(define/pp (cairo_move_to c x y)
+  (define-values (dx dy) (user->dev c x y))
+  (cond
+    [(eq? (cr-last-op c) 'move)
+     ;; Cairo replaces a trailing move_to; Skia does, too
+     (dev-move-to! c dx dy)]
+    [else (dev-move-to! c dx dy)]))
+
+(define/pp (cairo_line_to c x y)
+  (define-values (dx dy) (user->dev c x y))
+  (dev-line-to! c dx dy))
+
+(define/pp (cairo_rel_move_to c x y)
+  (when (cr-has-cp? c)
+    (define-values (dx dy) (m-apply-dist (cr-ctm c) (fl x) (fl y)))
+    (dev-move-to! c (fl+ (cr-cp-x c) dx) (fl+ (cr-cp-y c) dy))))
+
+(define/pp (cairo_rel_line_to c x y)
+  (when (cr-has-cp? c)
+    (define-values (dx dy) (m-apply-dist (cr-ctm c) (fl x) (fl y)))
+    (dev-line-to! c (fl+ (cr-cp-x c) dx) (fl+ (cr-cp-y c) dy))))
+
+(define/pp (cairo_curve_to c x1 y1 x2 y2 x3 y3)
+  (define-values (a b) (user->dev c x1 y1))
+  (define-values (d e) (user->dev c x2 y2))
+  (define-values (f g) (user->dev c x3 y3))
+  (dev-curve-to! c a b d e f g))
+
+(define/pp (cairo_close_path c) (dev-close! c))
+
+(define/pp (cairo_rectangle c x y w h)
+  (let ([x (fl x)] [y (fl y)] [w (fl w)] [h (fl h)])
+    (cairo_move_to c x y)
+    (cairo_rel_line_to c w 0.0)
+    (cairo_rel_line_to c 0.0 h)
+    (cairo_rel_line_to c (fl- 0.0 w) 0.0)
+    (cairo_close_path c)))
+
+;; Arcs, following cairo-arc.c so that paths have the same shape
+(define arc-error-table
+  (vector (cons (/ pi 1.0) 0.0185185185185185036127)
+          (cons (/ pi 2.0) 0.000272567143730179811158)
+          (cons (/ pi 3.0) 2.38647043651461047433e-05)
+          (cons (/ pi 4.0) 4.2455377443222443279e-06)
+          (cons (/ pi 5.0) 1.11281001494389081528e-06)
+          (cons (/ pi 6.0) 3.72662000942734705475e-07)
+          (cons (/ pi 7.0) 1.47783685574284411325e-07)
+          (cons (/ pi 8.0) 6.63240432022601149057e-08)
+          (cons (/ pi 9.0) 3.2715520137536980553e-08)
+          (cons (/ pi 10.0) 1.73863223499021216974e-08)
+          (cons (/ pi 11.0) 9.81410988043554039085e-09)))
+
+(define (arc-error-normalized angle)
+  (* k2/27 (expt (sin (/ angle 4.0)) 6) (/ 1.0 (expt (cos (/ angle 4.0)) 2))))
+(define k2/27 (/ 2.0 27.0))
+
+(define (arc-max-angle tolerance)
+  (or (for/first ([e (in-vector arc-error-table)] #:when (< (cdr e) tolerance)) (car e))
+      (let loop ([i 12])
+        (define angle (/ pi i))
+        (if (and (> (arc-error-normalized angle) tolerance) (< i 1000))
+            (loop (add1 i))
+            angle))))
+
+(define (arc-segments-needed angle radius ctm tolerance)
+  (define a (m-xx ctm)) (define b (m-yx ctm)) (define c (m-xy ctm)) (define d (m-yy ctm))
+  (define i (+ (* a a) (* b b)))
+  (define j (+ (* c c) (* d d)))
+  (define f (* 0.5 (+ i j)))
+  (define g (* 0.5 (- i j)))
+  (define h (+ (* a c) (* b d)))
+  (define major-axis (* radius (sqrt (+ f (sqrt (+ (* g g) (* h h)))))))
+  (if (<= major-axis 0.0)
+      1
+      (max 1 (inexact->exact (ceiling (/ (abs angle) (arc-max-angle (/ 0.1 major-axis))))))))
+
+(define (arc-segment c xc yc radius angle-a angle-b)
+  (define r-sin-a (* radius (sin angle-a)))
+  (define r-cos-a (* radius (cos angle-a)))
+  (define r-sin-b (* radius (sin angle-b)))
+  (define r-cos-b (* radius (cos angle-b)))
+  (define h (* k4/3 (tan (/ (- angle-b angle-a) 4.0))))
+  (cairo_curve_to c
+                  (- (+ xc r-cos-a) (* h r-sin-a)) (+ yc r-sin-a (* h r-cos-a))
+                  (+ xc r-cos-b (* h r-sin-b)) (- (+ yc r-sin-b) (* h r-cos-b))
+                  (+ xc r-cos-b) (+ yc r-sin-b)))
+(define k4/3 (/ 4.0 3.0))
+
+(define (arc-in-direction c xc yc radius angle-min angle-max forward?)
+  (let ([angle-max (let loop ([am angle-max])
+                     (if (> (- am angle-min) (* 4 pi)) (loop (- am (* 2 pi))) am))])
+    (cond
+      [(> (- angle-max angle-min) pi)
+       (define mid (+ angle-min (/ (- angle-max angle-min) 2.0)))
+       (if forward?
+           (begin (arc-in-direction c xc yc radius angle-min mid forward?)
+                  (arc-in-direction c xc yc radius mid angle-max forward?))
+           (begin (arc-in-direction c xc yc radius mid angle-max forward?)
+                  (arc-in-direction c xc yc radius angle-min mid forward?)))]
+      [(not (= angle-max angle-min))
+       (define segments (arc-segments-needed (- angle-max angle-min) radius (cr-ctm c) 0.1))
+       (define step0 (/ (- angle-max angle-min) segments))
+       (define-values (a0 a1 step)
+         (if forward?
+             (values angle-min angle-max step0)
+             (values angle-max angle-min (- step0))))
+       (cairo_line_to c (+ xc (* radius (cos a0))) (+ yc (* radius (sin a0))))
+       (let loop ([i 0] [a a0])
+         (if (< i (sub1 segments))
+             (begin (arc-segment c xc yc radius a (+ a step))
+                    (loop (add1 i) (+ a step)))
+             (arc-segment c xc yc radius a a1)))])))
+
+(define/pp (cairo_arc c xc yc radius angle1 angle2)
+  (let* ([xc (fl xc)] [yc (fl yc)] [radius (fl radius)] [angle1 (fl angle1)] [angle2 (fl angle2)]
+         [angle2 (if (< angle2 angle1)
+                     (let* ([a (- angle2 angle1)]
+                            [a (- a (* (* 2 pi) (truncate (/ a (* 2 pi)))))]
+                            [a (if (< a 0) (+ a (* 2 pi)) a)])
+                       (+ a angle1))
+                     angle2)])
+    (cond
+      [(<= radius 0.0) (cairo_line_to c xc yc)]
+      [else
+       (cairo_line_to c (+ xc (* radius (cos angle1))) (+ yc (* radius (sin angle1))))
+       (when (> angle2 angle1)
+         (arc-in-direction c xc yc radius angle1 angle2 #t))])))
+
+(define/pp (cairo_arc_negative c xc yc radius angle1 angle2)
+  (let* ([xc (fl xc)] [yc (fl yc)] [radius (fl radius)] [angle1 (fl angle1)] [angle2 (fl angle2)]
+         [angle2 (if (> angle2 angle1)
+                     (let* ([a (- angle2 angle1)]
+                            [a (- a (* (* 2 pi) (truncate (/ a (* 2 pi)))))]
+                            [a (if (> a 0) (- a (* 2 pi)) a)])
+                       (+ a angle1))
+                     angle2)])
+    (cond
+      [(<= radius 0.0) (cairo_line_to c xc yc)]
+      [else
+       (cairo_line_to c (+ xc (* radius (cos angle1))) (+ yc (* radius (sin angle1))))
+       (when (< angle2 angle1)
+         (arc-in-direction c xc yc radius angle2 angle1 #f))])))
+
+;; ------------------------------------------------------------------------
+;; Drawing
+
+(define/pp (cairo_paint c) (do-paint c 1.0))
+(define/pp (cairo_paint_with_alpha c a) (do-paint c (fl a)))
+(define/pp (cairo_fill c) (do-fill c) (reset-path! c))
+(define/pp (cairo_fill_preserve c) (do-fill c))
+(define/pp (cairo_stroke c) (do-stroke c) (reset-path! c))
+(define/pp (cairo_stroke_preserve c) (do-stroke c))
+
+(define/pp (cairo_mask c p)
+  (do-paint c 1.0 #:mask p #:mask-ctm (cr-ctm c)))
+
+(define/pp (cairo_mask_surface c s x y)
+  (define p (new-pattern 'surface #:surface (->surface s)))
+  (set-pattern-matrix! p (m-translate (fl (- x)) (fl (- y))))
+  (do-paint c 1.0 #:mask p #:mask-ctm (cr-ctm c))
+  (pattern-release! p))
+
+(define/pp (cairo_show_page c)
+  (define s (cr-target c))
+  (when (eq? (surface-kind s) 'pdf)
+    (pdf-next-page! s)))
+
+;; ------------------------------------------------------------------------
+;; Clipping
+
+(define/pp (cairo_clip c)
+  (define g (cr-gs c))
+  (define p (sk_path_clone (cr-path c)))
+  (sk_path_set_filltype p (fill-rule->sk (gstate-fill-rule g)))
+  (define box (vector p))
+  (register-finalizer box (lambda (b) (sk_path_delete (vector-ref b 0))))
+  (set-gstate-clip! g (cons (clip-item box (gstate-fill-rule g)
+                                       (not (= (gstate-antialias g) CAIRO_ANTIALIAS_NONE)))
+                            (gstate-clip g)))
+  (reset-path! c))
+
+(define/pp (cairo_reset_clip c)
+  (set-gstate-clip! (cr-gs c) '()))
+
+(define/pp (cairo_clip_extents c)
+  (define-values (l t r b)
+    (let ([v (call-with-values (lambda () (clip-device-bounds c)) list)])
+      (if (= 4 (length v)) (apply values v) (values 0.0 0.0 0.0 0.0))))
+  (cond
+    [(and (= l r) (= t b) (= l 0.0)) (values 0.0 0.0 0.0 0.0)]
+    [else
+     (define inv (or (m-invert (cr-ctm c)) identity-m))
+     (m-bbox inv l t r b)]))
+
+(define (cairo_rectangle_list_destroy l) (void))
+(define (cairo_copy_clip_rectangle_list c) (make-cairo_rectangle_list_t -1 #f 0))
+(provide-protected cairo_rectangle_list_destroy cairo_copy_clip_rectangle_list)
+
+(define/pp (cairo_in_fill c x y)
+  (define-values (dx dy) (user->dev c x y))
+  (define p (cr-path c))
+  (sk_path_set_filltype p (fill-rule->sk (gstate-fill-rule (cr-gs c))))
+  (sk_path_contains p dx dy))
+
+;; ------------------------------------------------------------------------
+;; Extents
+
+(define (user-bounds-of p tight?)
+  (define r (make-sk_rect 0.0 0.0 0.0 0.0))
+  (if tight? (sk_path_compute_tight_bounds p r) (sk_path_get_bounds p r))
+  (values (fl (sk_rect-left r)) (fl (sk_rect-top r)) (fl (sk_rect-right r)) (fl (sk_rect-bottom r))))
+
+(define/pp (cairo_path_extents c)
+  (define inv (m-invert (cr-ctm c)))
+  (cond
+    [(or (not inv) (zero? (sk_path_count_points (cr-path c)))) (values 0.0 0.0 0.0 0.0)]
+    [else
+     (define p (path-in-space c inv))
+     (begin0 (user-bounds-of p #t) (sk_path_delete p))]))
+
+(define/pp (cairo_fill_extents c)
+  (define inv (m-invert (cr-ctm c)))
+  (cond
+    [(or (not inv) (zero? (sk_path_count_points (cr-path c)))) (values 0.0 0.0 0.0 0.0)]
+    [else
+     (define p (path-in-space c inv))
+     (define-values (l t r b) (user-bounds-of p #t))
+     (sk_path_delete p)
+     (if (or (= l r) (= t b))
+         (values 0.0 0.0 0.0 0.0)
+         (values l t r b))]))
+
+(define/pp (cairo_stroke_extents c)
+  (define out (and (positive? (gstate-line-width (cr-gs c)))
+                   (positive? (sk_path_count_points (cr-path c)))
+                   (stroke-outline c)))
+  (cond
+    [(not out) (values 0.0 0.0 0.0 0.0)]
+    [else
+     (define-values (l t r b) (user-bounds-of out #t))
+     (sk_path_delete out)
+     (values l t r b)]))
+
+;; ------------------------------------------------------------------------
+;; copy_path
+
+(define (cairo_path_destroy* p)
+  (free (cairo_path_t-data p))
+  (free p))
+(define cairo_path_destroy ((deallocator) cairo_path_destroy*))
+
+(define (cairo_copy_path* c)
+  (define inv (or (m-invert (cr-ctm c)) identity-m))
+  (define it (sk_path_create_rawiter (cr-path c)))
+  (define pts (malloc (* 4 (ctype-sizeof _sk_point)) 'atomic-interior))
+  (define (pt i) (m-apply inv (fl (ptr-ref pts _float (* 2 i))) (fl (ptr-ref pts _float (add1 (* 2 i))))))
+  ;; collect elements: (list 'move x y) ...
+  (define elems
+    (let loop ([acc '()] [start #f] [pending-close? #f])
+      (define v (sk_path_rawiter_next it pts))
+      (define (flush-close acc)
+        (if (and pending-close? start)
+            (cons (list 'move (car start) (cdr start)) acc)
+            acc))
+      (cond
+        [(= v SK_VERB_DONE) (reverse (flush-close acc))]
+        [(= v SK_VERB_MOVE)
+         (define-values (x y) (pt 0))
+         (loop (cons (list 'move x y) acc) (cons x y) #f)]
+        [(= v SK_VERB_LINE)
+         (define-values (x y) (pt 1))
+         (loop (cons (list 'line x y) (flush-close acc)) start #f)]
+        [(= v SK_VERB_CUBIC)
+         (define-values (x1 y1) (pt 1))
+         (define-values (x2 y2) (pt 2))
+         (define-values (x3 y3) (pt 3))
+         (loop (cons (list 'curve x1 y1 x2 y2 x3 y3) (flush-close acc)) start #f)]
+        [(= v SK_VERB_CLOSE)
+         (loop (cons (list 'close) (flush-close acc)) start #t)]
+        [else (loop acc start pending-close?)])))
+  (sk_path_rawiter_destroy it)
+  (define n (for/sum ([e (in-list elems)])
+              (case (car e) [(move line) 2] [(curve) 4] [(close) 1])))
+  (define sz (ctype-sizeof _cairo_path_data_t))
+  (define data (malloc (* (max n 1) sz) 'raw))
+  (let loop ([elems elems] [i 0])
+    (unless (null? elems)
+      (define e (car elems))
+      (define (hdr! type len)
+        (ptr-set! data _int (quotient (* i sz) 4) type)
+        (ptr-set! data _int (add1 (quotient (* i sz) 4)) len))
+      (define (pt! j x y)
+        (ptr-set! data _double (* 2 (+ i j)) x)
+        (ptr-set! data _double (add1 (* 2 (+ i j))) y))
+      (case (car e)
+        [(move) (hdr! CAIRO_PATH_MOVE_TO 2) (pt! 1 (cadr e) (caddr e)) (loop (cdr elems) (+ i 2))]
+        [(line) (hdr! CAIRO_PATH_LINE_TO 2) (pt! 1 (cadr e) (caddr e)) (loop (cdr elems) (+ i 2))]
+        [(curve) (hdr! CAIRO_PATH_CURVE_TO 4)
+                 (pt! 1 (list-ref e 1) (list-ref e 2))
+                 (pt! 2 (list-ref e 3) (list-ref e 4))
+                 (pt! 3 (list-ref e 5) (list-ref e 6))
+                 (loop (cdr elems) (+ i 4))]
+        [(close) (hdr! CAIRO_PATH_CLOSE_PATH 1) (loop (cdr elems) (+ i 1))])))
+  (define path (malloc _cairo_path_t 'raw))
+  (cpointer-push-tag! path 'cairo_path_t)
+  (set-cairo_path_t-status! path 0)
+  (set-cairo_path_t-data! path data)
+  (set-cairo_path_t-num_data! path n)
+  path)
+
+(define cairo_copy_path ((allocator cairo_path_destroy) cairo_copy_path*))
+(provide-protected cairo_path_destroy cairo_copy_path)
+
+(provide cairo-path->list)
+(define (cairo-path->list path)
+  (define len (cairo_path_t-num_data path))
+  (define data (cairo_path_t-data path))
+  (let loop ([i 0])
+    (if (= i len)
+        null
+        (let ([h (union-ref (ptr-ref data _cairo_path_data_t i) 0)])
+          (cons (let ([t (cairo_path_data_t_header-type h)])
+                  (cond
+                   [(or (= t CAIRO_PATH_MOVE_TO)
+                        (= t CAIRO_PATH_LINE_TO))
+                    (define a (union-ref (ptr-ref data _cairo_path_data_t (add1 i)) 1))
+                    (list (if (= t CAIRO_PATH_MOVE_TO) 'move 'line)
+                          (cairo_path_data_t_point-x a)
+                          (cairo_path_data_t_point-y a))]
+                   [(= t CAIRO_PATH_CURVE_TO)
+                    (define a (union-ref (ptr-ref data _cairo_path_data_t (+ 1 i)) 1))
+                    (define b (union-ref (ptr-ref data _cairo_path_data_t (+ 2 i)) 1))
+                    (define c (union-ref (ptr-ref data _cairo_path_data_t (+ 3 i)) 1))
+                    (list 'curve
+                          (cairo_path_data_t_point-x a) (cairo_path_data_t_point-y a)
+                          (cairo_path_data_t_point-x b) (cairo_path_data_t_point-y b)
+                          (cairo_path_data_t_point-x c) (cairo_path_data_t_point-y c))]
+                   [(= t CAIRO_PATH_CLOSE_PATH)
+                    '(close)]))
+                (loop (+ i (cairo_path_data_t_header-length h))))))))
+
+;; ------------------------------------------------------------------------
+;; Surfaces: public API
+
+(define (cairo_surface_destroy* s-in)
+  (define s (->surface s-in))
+  (when s (surface-release! s)))
+(define cairo_surface_destroy ((deallocator) cairo_surface_destroy*))
+(provide-protected cairo_surface_destroy)
+
+(define cairo_image_surface_create
+  ((allocator cairo_surface_destroy)
+   (lambda (format w h) (make-image-surface format w h))))
+(provide-protected cairo_image_surface_create)
+
+(define/pp (cairo_surface_create_similar s-in content w h)
+  (make-image-surface (cond
+                        [(= content CAIRO_CONTENT_COLOR) CAIRO_FORMAT_RGB24]
+                        [(= content CAIRO_CONTENT_ALPHA) CAIRO_FORMAT_A8]
+                        [else CAIRO_FORMAT_ARGB32])
+                      w h))
+
+(define/pp (cairo_surface_status s) CAIRO_STATUS_SUCCESS)
+(define/pp (cairo_surface_get_type s-in)
+  (define s (->surface s-in))
+  (case (surface-kind s)
+    [(recording) CAIRO_SURFACE_TYPE_RECORDING]
+    [(pdf) CAIRO_SURFACE_TYPE_PDF]
+    [else (if (surface-quartz? s) CAIRO_SURFACE_TYPE_QUARTZ CAIRO_SURFACE_TYPE_IMAGE)]))
+
+(define/pp (cairo_surface_finish s-in)
+  (define s (->surface s-in))
+  (when (eq? (surface-kind s) 'pdf)
+    (pdf-finish! s)))
+(define/pp (cairo_surface_flush s) (void))
+(define/pp (cairo_surface_mark_dirty s) (void))
+
+(define/pp (cairo_image_surface_get_data s-in)
+  (define s (->surface s-in))
+  (define n (* (surface-stride s) (surface-height s)))
+  (define bstr (make-bytes n))
+  (when (surface-pixels s) (memcpy bstr (surface-pixels s) n))
+  bstr)
+(define/pp (cairo_image_surface_get_data* s-in) (surface-pixels (->surface s-in)))
+(define/pp (cairo_image_surface_get_width s-in) (surface-width (->surface s-in)))
+(define/pp (cairo_image_surface_get_height s-in) (surface-height (->surface s-in)))
+(define/pp (cairo_image_surface_get_stride s-in) (surface-stride (->surface s-in)))
+(define/pp (cairo_image_surface_get_format s-in) (surface-format (->surface s-in)))
+
+(define cairo_recording_surface_create
+  ((allocator cairo_surface_destroy)
+   (lambda (content rect)
+     (make-recording-surface (and rect (vector (cairo_rectangle_t-x rect) (cairo_rectangle_t-y rect)
+                                               (cairo_rectangle_t-width rect) (cairo_rectangle_t-height rect)))))))
+(provide-protected cairo_recording_surface_create)
+
+(define/pp (cairo_recording_surface_ink_extents s-in)
+  (define s (->surface s-in))
+  (define ink (surface-ink s))
+  (if ink
+      (values (vector-ref ink 0) (vector-ref ink 1)
+              (- (vector-ref ink 2) (vector-ref ink 0))
+              (- (vector-ref ink 3) (vector-ref ink 1)))
+      (values 0.0 0.0 0.0 0.0)))
+
+(define/pp (cairo_surface_set_user_data s-in key data destroy)
+  (define s (->surface s-in))
+  (surface-prop-set! s (cast key _pointer _intptr) (cons data destroy))
+  CAIRO_STATUS_SUCCESS)
+
+;; ------------------------------------------------------------------------
+;; Groups (offscreen surfaces of the target's size)
+
+(define/pp (cairo_push_group c)
+  (define base (cr-target c))
+  (define s (case (surface-kind base)
+              [(image) (make-image-surface CAIRO_FORMAT_ARGB32 (surface-width base) (surface-height base))]
+              [else (make-recording-surface (surface-extents base))]))
+  (cairo_save c)
+  (set-cr-groups! c (cons (cons base (length (cr-saves c))) (cr-groups c)))
+  (set-cr-target! c s)
+  (set-surface-applied-clip! s (gensym)))
+
+(define (pop-group! c)
+  (define gp (car (cr-groups c)))
+  (define s (cr-target c))
+  (set-cr-groups! c (cdr (cr-groups c)))
+  (set-cr-target! c (car gp))
+  (let loop ()
+    (when (> (length (cr-saves c)) (sub1 (cdr gp)))
+      (cairo_restore c)
+      (loop)))
+  (define p (new-pattern 'surface #:surface s))
+  (surface-release! s)
+  p)
+
+(define/pp (cairo_pop_group c)
+  (if (null? (cr-groups c)) #f (pop-group! c)))
+
+(define/pp (cairo_pop_group_to_source c)
+  (unless (null? (cr-groups c))
+    (define p (pop-group! c))
+    (set-source! c p)
+    (pattern-release! p)))
+
+;; ------------------------------------------------------------------------
+;; Patterns: public API
+
+(define (cairo_pattern_destroy* p) (pattern-release! p))
+(define cairo_pattern_destroy ((deallocator) cairo_pattern_destroy*))
+(define cairo_pattern_create_for_surface
+  ((allocator cairo_pattern_destroy)
+   (lambda (s) (new-pattern 'surface #:surface (->surface s)))))
+(define cairo_pattern_reference
+  ((retainer cairo_pattern_destroy car)
+   (lambda (p) (pattern-reference! p))))
+(define cairo_pattern_create_linear
+  ((allocator cairo_pattern_destroy)
+   (lambda (x0 y0 x1 y1)
+     (new-pattern 'linear #:geometry (vector x0 y0 x1 y1) #:extend CAIRO_EXTEND_PAD))))
+(define cairo_pattern_create_radial
+  ((allocator cairo_pattern_destroy)
+   (lambda (cx0 cy0 r0 cx1 cy1 r1)
+     (new-pattern 'radial #:geometry (vector cx0 cy0 r0 cx1 cy1 r1) #:extend CAIRO_EXTEND_PAD))))
+(provide-protected cairo_pattern_destroy cairo_pattern_create_for_surface cairo_pattern_reference
+                   cairo_pattern_create_linear cairo_pattern_create_radial)
+
+(define/pp (cairo_pattern_set_matrix p mp) (set-pattern-matrix! p (cm->m mp)))
+(define/pp (cairo_pattern_get_matrix p mp) (m->cm! (pattern-matrix p) mp))
+(define/pp (cairo_pattern_set_extend p e) (set-pattern-extend! p e))
+(define/pp (cairo_pattern_get_extend p) (pattern-extend p))
+(define/pp (cairo_pattern_set_filter p f) (set-pattern-filter! p f))
+(define/pp (cairo_pattern_get_filter p) (pattern-filter p))
+(define/pp (cairo_pattern_status p) CAIRO_STATUS_SUCCESS)
+(define/pp (cairo_pattern_get_type p)
+  (case (pattern-kind p)
+    [(solid) CAIRO_PATTERN_TYPE_SOLID]
+    [(surface) CAIRO_PATTERN_TYPE_SURFACE]
+    [(linear) CAIRO_PATTERN_TYPE_LINEAR]
+    [else CAIRO_PATTERN_TYPE_RADIAL]))
+(define/pp (cairo_pattern_get_surface p) (pattern-surface p))
+(define/pp (cairo_pattern_add_color_stop_rgb p offset r g b)
+  (cairo_pattern_add_color_stop_rgba p offset r g b 1.0))
+(define/pp (cairo_pattern_add_color_stop_rgba p offset r g b a)
+  (set-pattern-stops! p (cons (vector (fl offset) (fl r) (fl g) (fl b) (fl a)) (pattern-stops p))))
+
+;; ------------------------------------------------------------------------
+;; Font options and glyphs
+
+(define cairo_font_options_destroy ((deallocator) (lambda (o) (void))))
+(define cairo_font_options_create ((allocator cairo_font_options_destroy) new-font-options))
+(provide-protected cairo_font_options_destroy cairo_font_options_create)
+(define/pp (cairo_font_options_copy dest src)
+  (set-font-options-antialias! dest (font-options-antialias src))
+  (set-font-options-hint-metrics! dest (font-options-hint-metrics src))
+  (set-font-options-hint-style! dest (font-options-hint-style src)))
+(define/pp (cairo_get_font_options c o)
+  (define fo (gstate-font-options (cr-gs c)))
+  (when fo (cairo_font_options_copy o fo)))
+(define/pp (cairo_set_font_options c o)
+  (define fo (new-font-options))
+  (cairo_font_options_copy fo o)
+  (set-gstate-font-options! (cr-gs c) fo))
+(define/pp (cairo_font_options_set_antialias o v) (set-font-options-antialias! o v))
+(define/pp (cairo_font_options_set_hint_metrics o v) (set-font-options-hint-metrics! o v))
+(define/pp (cairo_font_options_set_hint_style o v) (set-font-options-hint-style! o v))
+
+;; Cairo's own "toy" text API is not used by racket/draw; glyphs are drawn by the
+;; Pango shim instead.
+(define/pp (cairo_show_glyphs c glyphs n) (void))
+
+;; ------------------------------------------------------------------------
+;; PNG streams via Skia codecs
+
+(define (encode-surface-png s)
+  ;; returns bytes or #f
+  (define info (format->imageinfo (surface-format s) (surface-width s) (surface-height s)))
+  (define pm (sk_pixmap_new_with_params info (surface-pixels s) (surface-stride s)))
+  (define ws (sk_dynamicmemorywstream_new))
+  (define ok? (sk_pngencoder_encode ws pm (make-sk_pngencoder_options #xF8 6 #f #f #f)))
+  (define n (sk_wstream_bytes_written ws))
+  (define bstr (make-bytes n))
+  (when ok? (sk_dynamicmemorywstream_copy_to ws bstr))
+  (sk_dynamicmemorywstream_destroy ws)
+  (sk_pixmap_destructor pm)
+  (and ok? bstr))
+
+(define/pp (cairo_surface_write_to_png_stream s-in proc)
+  (define s (->surface s-in))
+  (define bstr (and (eq? (surface-kind s) 'image) (encode-surface-png s)))
+  (cond
+    [bstr
+     (define n (bytes-length bstr))
+     (define buf (malloc (max 1 n) 'raw))
+     (memcpy buf bstr n)
+     (define r (proc #f buf n))
+     (free buf)
+     r]
+    [else 1]))
+
+;; decode PNG/JPEG bytes into a new ARGB32 image surface, or #f
+(define (decode-image-bytes bstr)
+  (define data (sk_data_new_with_copy bstr (bytes-length bstr)))
+  (define codec (sk_codec_new_from_data data))
+  (cond
+    [(not codec) (sk_data_unref data) #f]
+    [else
+     (define info (make-sk_imageinfo #f 0 0 0 0))
+     (sk_codec_get_info codec info)
+     (define w (sk_imageinfo-width info))
+     (define h (sk_imageinfo-height info))
+     (define s (make-image-surface CAIRO_FORMAT_ARGB32 w h))
+     (define r (sk_codec_get_pixels codec (format->imageinfo CAIRO_FORMAT_ARGB32 w h)
+                                    (surface-pixels s) (surface-stride s) #f))
+     (sk_codec_destroy codec)
+     (sk_data_unref data)
+     (if (memv r '(0 1)) s (begin (surface-release! s) #f))]))
+
+(define/pp (cairo_image_surface_create_from_png_stream proc)
+  ;; read the PNG chunk by chunk: signature, then (len type data crc)* up to IEND
+  (define buf (malloc 65536 'raw))
+  (define (read-n n)
+    (let loop ([n n] [acc '()])
+      (cond
+        [(zero? n) (apply bytes-append (reverse acc))]
+        [else
+         (define k (min n 65536))
+         (define st (proc #f buf k))
+         (cond
+           [(not (= st CAIRO_STATUS_SUCCESS)) #f]
+           [else
+            (define b (make-bytes k))
+            (memcpy b buf k)
+            (loop (- n k) (cons b acc))])])))
+  (define all
+    (let ([sig (read-n 8)])
+      (and sig
+           (let loop ([acc (list sig)])
+             (define hdr (read-n 8))
+             (cond
+               [(not hdr) #f]
+               [else
+                (define len (integer-bytes->integer hdr #f #t 0 4))
+                (define rest (read-n (+ len 4)))
+                (cond
+                  [(not rest) #f]
+                  [(equal? (subbytes hdr 4 8) #"IEND") (apply bytes-append (reverse (list* rest hdr acc)))]
+                  [else (loop (list* rest hdr acc))])])))))
+  (free buf)
+  (and all (decode-image-bytes all)))
+
+;; ------------------------------------------------------------------------
+;; PDF via sk_document; PS and SVG are not available
+
+(define (pdf-surface-create proc w h)
+  (define ws (sk_dynamicmemorywstream_new))
+  (define doc (sk_document_create_pdf_from_stream ws))
+  (define s (register-surface!
+             (surface (make-handle 'cairo_surface_t) 'pdf CAIRO_FORMAT_ARGB32 w h 0 #f #f #f 0
+                      '() 1 doc #f #f #f #f #f)))
+  (surface-prop-set! s 'stream ws)
+  (surface-prop-set! s 'proc proc)
+  (pdf-begin-page! s)
+  s)
+
+(define (pdf-begin-page! s)
+  (define canvas (sk_document_begin_page (surface-recorder s) (fl (surface-width s)) (fl (surface-height s)) #f))
+  (set-surface-canvas! s canvas)
+  (set-surface-base-count! s (sk_canvas_get_save_count canvas))
+  (set-surface-applied-clip! s '()))
+
+(define (pdf-next-page! s)
+  (when (surface-canvas s)
+    (sk_document_end_page (surface-recorder s))
+    (pdf-begin-page! s)))
+
+(define (pdf-finish! s)
+  (define doc (surface-recorder s))
+  (when doc
+    (when (surface-canvas s) (sk_document_end_page doc))
+    (sk_document_close doc)
+    (sk_document_unref doc)
+    (set-surface-recorder! s #f)
+    (set-surface-canvas! s #f)
+    (define ws (surface-prop s 'stream))
+    (define n (sk_wstream_bytes_written ws))
+    (define buf (malloc (max n 1) 'raw))
+    (sk_dynamicmemorywstream_copy_to ws buf)
+    (sk_dynamicmemorywstream_destroy ws)
+    ((surface-prop s 'proc) buf n)
+    (free buf)))
+
+(define (stream-surface-allocator make)
+  ((allocator cairo_surface_destroy) make))
+
+(define cairo_pdf_surface_create_for_stream
+  (stream-surface-allocator (lambda (proc w h) (pdf-surface-create proc w h))))
+(define (not-available who)
+  (lambda args
+    (raise (exn:fail:unsupported
+            (format "~a: not available in the Skia backend of racket/draw" who)
+            (current-continuation-marks)))))
+(define cairo_ps_surface_create_for_stream (not-available 'cairo_ps_surface_create_for_stream))
+(define cairo_svg_surface_create_for_stream (not-available 'cairo_svg_surface_create_for_stream))
+(define cairo_ps_surface_create (not-available 'cairo_ps_surface_create))
+(define (cairo_ps_surface_set_eps s b) (void))
+(define (cairo_ps_surface_dsc_begin_setup s) (void))
+(define (cairo_ps_surface_dsc_comment s str) (void))
+(provide-protected cairo_pdf_surface_create_for_stream cairo_ps_surface_create_for_stream
+                   cairo_svg_surface_create_for_stream cairo_ps_surface_create
+                   cairo_ps_surface_set_eps cairo_ps_surface_dsc_begin_setup cairo_ps_surface_dsc_comment)
+
+;; ------------------------------------------------------------------------
+;; Platform surfaces
+;;
+;; "Quartz" surfaces are image surfaces that can also hand out a CoreGraphics bitmap
+;; context over their pixels (used by racket/draw's emoji rendering on Mac OS and iOS).
+;; Win32 and Xlib surfaces are not available.
+
+(define cairo_quartz_surface_create
+  ((allocator cairo_surface_destroy)
+   (lambda (format w h) (make-image-surface format w h #:quartz? #t))))
+(define cairo_quartz_surface_create_for_cg_context
+  (not-available 'cairo_quartz_surface_create_for_cg_context))
+
+(define cg-lib
+  (and (eq? 'macosx (system-type))
+       (ffi-lib "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics" #:fail (lambda () #f))))
+(define-syntax-rule (defcg name type)
+  (define name (and cg-lib (get-ffi-obj 'name cg-lib type (lambda () #f)))))
+(define _CGContextRef (_cpointer 'CGContextRef))
+(define _CGFloat (if (eqv? 64 (system-type 'word)) _double _float))
+(define-cstruct _CGRect ([x _CGFloat] [y _CGFloat] [w _CGFloat] [h _CGFloat]))
+(defcg CGColorSpaceCreateDeviceRGB (_fun -> _pointer))
+(defcg CGColorSpaceRelease (_fun _pointer -> _void))
+(defcg CGBitmapContextCreate (_fun _pointer _size _size _size _size _pointer _uint32 -> (_or-null _CGContextRef)))
+(defcg CGContextRelease (_fun _CGContextRef -> _void))
+(defcg CGContextTranslateCTM (_fun _CGContextRef _CGFloat _CGFloat -> _void))
+(defcg CGContextScaleCTM (_fun _CGContextRef _CGFloat _CGFloat -> _void))
+(defcg CGContextSaveGState (_fun _CGContextRef -> _void))
+(defcg CGContextRestoreGState (_fun _CGContextRef -> _void))
+(defcg CGContextClipToRect (_fun _CGContextRef _CGRect -> _void))
+
+(define (surface-cg-context s)
+  (or (surface-cg s)
+      (and (surface-quartz? s)
+           CGBitmapContextCreate
+           (surface-pixels s)
+           (= (surface-format s) CAIRO_FORMAT_ARGB32)
+           (let* ([cs (CGColorSpaceCreateDeviceRGB)]
+                  ;; kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little = BGRA premultiplied
+                  [cg (CGBitmapContextCreate (surface-pixels s) (surface-width s) (surface-height s)
+                                             8 (surface-stride s) cs (bitwise-ior 2 (arithmetic-shift 2 12)))])
+             (CGColorSpaceRelease cs)
+             (when cg
+               ;; Cairo's device space: origin at the top left, y down
+               (CGContextTranslateCTM cg 0.0 (fl (surface-height s)))
+               (CGContextScaleCTM cg 1.0 -1.0)
+               (set-surface-cg! s cg))
+             cg))))
+
+(define (release-cg! s)
+  (when (surface-cg s)
+    (CGContextRelease (surface-cg s))
+    (set-surface-cg! s #f)))
+
+(define/pp (cairo_quartz_surface_get_cg_context s-in)
+  (define s (->surface s-in))
+  (and s (surface-cg-context s)))
+
+(define/pp (cairo_quartz_get_cg_context_with_clip c)
+  (define s (cr-target c))
+  (define cg (surface-cg-context s))
+  (when cg
+    (CGContextSaveGState cg)
+    (define-values (l t r b)
+      (let ([v (call-with-values (lambda () (clip-device-bounds c)) list)])
+        (if (= 4 (length v)) (apply values v) (values 0.0 0.0 0.0 0.0))))
+    (unless (null? (gstate-clip (cr-gs c)))
+      (CGContextClipToRect cg (make-CGRect l t (- r l) (- b t)))))
+  cg)
+
+(define/pp (cairo_quartz_finish_cg_context_with_clip c)
+  (define cg (surface-cg (cr-target c)))
+  (when cg (CGContextRestoreGState cg)))
+
+(define cairo_win32_surface_create (not-available 'cairo_win32_surface_create))
+(define cairo_win32_printing_surface_create (not-available 'cairo_win32_printing_surface_create))
+(define cairo_win32_surface_create_with_dib (not-available 'cairo_win32_surface_create_with_dib))
+(define cairo_win32_surface_create_with_ddb (not-available 'cairo_win32_surface_create_with_ddb))
+(define cairo_win32_surface_get_dc (not-available 'cairo_win32_surface_get_dc))
+(define cairo_xlib_surface_create (not-available 'cairo_xlib_surface_create))
+(provide-protected cairo_quartz_surface_create cairo_quartz_surface_create_for_cg_context
+                   cairo_win32_surface_create cairo_win32_printing_surface_create
+                   cairo_win32_surface_create_with_dib cairo_win32_surface_create_with_ddb
+                   cairo_win32_surface_get_dc cairo_xlib_surface_create)
+
+;; ------------------------------------------------------------------------
+;; Internal interface for "pango-skia.rkt" (not part of the Cairo API)
+
+(module+ internal
+  (provide cr? cr-ctm cr-has-cp? cr-cp-x cr-cp-y
+           cr-gs gstate-font-options gstate-antialias
+           font-options? font-options-antialias font-options-hint-metrics font-options-hint-style
+           new-font-options
+           m-invert m-apply m-mul m-bbox identity-m
+           call-with-user-canvas
+           append-user-sk-path!
+           recording-target? note-ink!
+           make-image-surface surface-release! decode-image-bytes
+           surface-pixels surface-stride surface-width surface-height ->surface))
