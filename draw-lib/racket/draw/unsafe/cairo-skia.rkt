@@ -276,13 +276,17 @@
   (hash-set! surface-registry (cast (surface-ptr s) _pointer _intptr) (make-weak-box s))
   s)
 
-;; accepts a surface struct or a cpointer to one (e.g. from `cast`)
+;; accepts a surface struct or a cpointer to one (e.g. from `cast`); a pointer to a
+;; surface that this backend did not create (such as a libcairo surface) is an error
 (define (->surface v)
   (cond
     [(surface? v) v]
     [(cpointer? v)
      (define b (hash-ref surface-registry (cast v _pointer _intptr) #f))
-     (and b (weak-box-value b))]
+     (or (and b (weak-box-value b))
+         (raise-arguments-error 'racket/draw
+                                "not a surface of the Skia backend (foreign cairo_surface_t pointers are not supported)"
+                                "pointer" v))]
     [else #f]))
 
 (define (surface-bounded? s) (not (eq? (surface-kind s) 'recording)))
@@ -927,36 +931,101 @@
         (sk_paint_set_blendmode p2 SK_BLEND_PLUS)
         (sk_canvas_draw_paint canvas p2)))))
 
+;; Operators for which a transparent source leaves the destination unchanged, so that a
+;; paint can be limited to the source's extent (as Cairo does).
+(define (bounded-op? op)
+  (not (memv op (list CAIRO_OPERATOR_CLEAR CAIRO_OPERATOR_SOURCE CAIRO_OPERATOR_IN
+                      CAIRO_OPERATOR_OUT CAIRO_OPERATOR_DEST_IN CAIRO_OPERATOR_DEST_ATOP))))
+
+;; Device-space bounds of the source when it is a surface without extension:
+;; (values l t r b D) with the pattern-space rectangle and D mapping it to device space,
+;; or #f
+(define (source-extent c)
+  (define g (cr-gs c))
+  (define src (gstate-source g))
+  (and (eq? (pattern-kind src) 'surface)
+       (= (pattern-extend src) CAIRO_EXTEND_NONE)
+       (let ([s (pattern-surface src)])
+         (define r
+           (case (surface-kind s)
+             [(recording) (let ([ink (surface-ink s)])
+                            (if ink
+                                (vector (vector-ref ink 0) (vector-ref ink 1) (vector-ref ink 2) (vector-ref ink 3))
+                                (vector 0.0 0.0 0.0 0.0)))]
+             [(image) (vector 0.0 0.0 (fl (surface-width s)) (fl (surface-height s)))]
+             [else #f]))
+         (and r
+              (cons r (m-mul (or (m-invert (pattern-matrix src)) identity-m) (gstate-source-ctm g)))))))
+
+;; Fast path: an image surface source under an axis-aligned transformation is drawn with
+;; drawImageRect instead of a shader. Returns #t if it drew.
+(define (draw-image-fast! c canvas alpha)
+  (define ext (source-extent c))
+  (define g (cr-gs c))
+  (define src (gstate-source g))
+  (define s (pattern-surface src))
+  (and ext
+       (eq? (surface-kind s) 'image)
+       (surface-pixels s)
+       (positive? (surface-width s)) (positive? (surface-height s))
+       (let ([D (cdr ext)])
+         (and (zero? (m-yx D)) (zero? (m-xy D))
+              (positive? (m-xx D)) (positive? (m-yy D))
+              (let* ([paint (cr-paint c)]
+                     [img (surface-image s (need-image-copy? c s))]
+                     [w (fl (surface-width s))]
+                     [h (fl (surface-height s))])
+                (sk_paint_reset paint)
+                (sk_paint_set_antialias paint (not (= (gstate-antialias g) CAIRO_ANTIALIAS_NONE)))
+                (sk_paint_set_blendmode paint (op->blend (gstate-op g)))
+                (sk_paint_set_color paint (argb alpha 0.0 0.0 0.0))
+                (define-values (l t) (m-apply D 0.0 0.0))
+                (define-values (r b) (m-apply D w h))
+                (sk_canvas_draw_image_rect canvas img #f (make-sk_rect l t r b)
+                                           (filter->sampling (pattern-filter src)) paint)
+                (sk_image_unref img)
+                (when (recording-target? c) (note-ink! c l t r b))
+                #t)))))
+
 (define (do-paint c alpha #:mask [mask #f] #:mask-ctm [mask-ctm #f])
   (define canvas (sync-canvas! c))
   (when canvas
-    (define special? (and mask (memv (gstate-op (cr-gs c)) (list CAIRO_OPERATOR_SOURCE CAIRO_OPERATOR_CLEAR))))
-    (define paint (if special?
-                      (begin (draw-masked-special! c canvas alpha mask mask-ctm) #f)
+    (define op (gstate-op (cr-gs c)))
+    (define special? (and mask (memv op (list CAIRO_OPERATOR_SOURCE CAIRO_OPERATOR_CLEAR))))
+    (define fast? (and (not mask) (bounded-op? op) (draw-image-fast! c canvas alpha)))
+    (define paint (if (or special? fast?)
+                      (begin (when special? (draw-masked-special! c canvas alpha mask mask-ctm)) #f)
                       (setup-paint! c identity-m alpha #:mask mask #:mask-ctm mask-ctm)))
     (when special? (note-ink! c (- UNBOUNDED) (- UNBOUNDED) UNBOUNDED UNBOUNDED))
     (when paint
-      (sk_canvas_draw_paint canvas paint)
-      (when (recording-target? c)
-        (define src (gstate-source (cr-gs c)))
-        (cond
-          [(and (eq? (pattern-kind src) 'surface)
-                (= (pattern-extend src) CAIRO_EXTEND_NONE)
-                (not mask))
-           ;; bounded by the source surface
-           (define s (pattern-surface src))
-           (define-values (l t r b)
-             (cond
-               [(eq? (surface-kind s) 'recording)
-                (define ink (surface-ink s))
-                (if ink
-                    (values (vector-ref ink 0) (vector-ref ink 1) (vector-ref ink 2) (vector-ref ink 3))
-                    (values 0.0 0.0 0.0 0.0))]
-               [else (values 0.0 0.0 (fl (surface-width s)) (fl (surface-height s)))]))
-           (define D (m-mul (or (m-invert (pattern-matrix src)) identity-m) (gstate-source-ctm (cr-gs c))))
-           (define-values (l2 t2 r2 b2) (m-bbox D l t r b))
-           (note-ink! c l2 t2 r2 b2)]
-          [else (note-ink! c (- UNBOUNDED) (- UNBOUNDED) UNBOUNDED UNBOUNDED)])))))
+      (define ext (and (bounded-op? op) (source-extent c)))
+      (cond
+        [ext
+         ;; cover the source rectangle, outset by one source pixel for filtering
+         (define r (car ext))
+         (define D (cdr ext))
+         (define l (- (vector-ref r 0) 1.0))
+         (define t (- (vector-ref r 1) 1.0))
+         (define rt (+ (vector-ref r 2) 1.0))
+         (define b (+ (vector-ref r 3) 1.0))
+         (define p (sk_path_new))
+         (define-values (x1 y1) (m-apply D l t))
+         (define-values (x2 y2) (m-apply D rt t))
+         (define-values (x3 y3) (m-apply D rt b))
+         (define-values (x4 y4) (m-apply D l b))
+         (sk_path_move_to p x1 y1)
+         (sk_path_line_to p x2 y2)
+         (sk_path_line_to p x3 y3)
+         (sk_path_line_to p x4 y4)
+         (sk_path_close p)
+         (sk_canvas_draw_path canvas p paint)
+         (sk_path_delete p)
+         (when (recording-target? c)
+           (define-values (l2 t2 r2 b2) (m-bbox D (vector-ref r 0) (vector-ref r 1) (vector-ref r 2) (vector-ref r 3)))
+           (note-ink! c l2 t2 r2 b2))]
+        [else
+         (sk_canvas_draw_paint canvas paint)
+         (note-ink! c (- UNBOUNDED) (- UNBOUNDED) UNBOUNDED UNBOUNDED)]))))
 
 ;; Draws with the canvas matrix set to the CTM: `proc` receives canvas and paint.
 ;; Used by the Pango shim for glyphs. Returns #f if nothing can be drawn.

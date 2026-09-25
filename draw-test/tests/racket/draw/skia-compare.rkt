@@ -348,7 +348,13 @@
 
 (define (pad s n) (if (< (string-length s) n) (string-append s (make-string (- n (string-length s)) #\space)) s))
 
+(define (skia-available?)
+  (with-handlers ([exn:fail? (lambda (e) #f)])
+    (dynamic-require 'racket/draw/unsafe/skia 'skia-lib)
+    #t))
+
 (let ([out (getenv "SKIA_COMPARE_OUT")])
-  (if out
-      (child out (let ([k (getenv "SKIA_COMPARE_KEEP")]) (and k (string->path k))))
-      (parent)))
+  (cond
+    [out (child out (let ([k (getenv "SKIA_COMPARE_KEEP")]) (and k (string->path k))))]
+    [(skia-available?) (parent)]
+    [else (printf "skia-compare: skipped, libSkiaSharp is not available (set SKIA_LIB)\n")]))
