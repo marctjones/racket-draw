@@ -265,20 +265,145 @@ Results on macOS 15, Apple silicon (2026-09-25):
   dashed lines, points, legend) and 3D surface plots, emoji and CJK text, and a two-page PDF.
   All match the native rendering closely; Cairo is not loaded.
 
-Performance (same machine; ms, lower is better):
+Performance: see the Performance section below.
 
-| workload | native | Skia |
+## Performance
+
+Issue #3 (milestone "Skia performance"): re-profile everything, including racket/gui's render
+thread, and add Skia-native fast paths only in the shim and only where a profile shows the
+time. `dc.rkt`, `bitmap.rkt` and the other upstream files are unchanged.
+
+### Method
+
+* Workloads: `draw-test/tests/racket/draw/skia-perf.rkt` (racket/draw micro-benchmarks,
+  pict/2htdp/plot scenes, and — loading racket/gui dynamically — a guibench-style canvas,
+  typing into a `text%` and paging through a 400-line editor). Final tables: headless
+  (`PLT_SKIA_HOST=headless`): live windows took the user's focus.
+* Times are **process CPU ms** (`CLOCK_PROCESS_CPUTIME_ID`), not wall time: the machine
+  (Apple M5, macOS) ran unrelated jobs at load averages of 15–70 during this work, which made
+  wall-clock numbers (guibench, the old table) unreproducible. `--compare N` runs the
+  variants as alternating subprocesses N times; tables give the **minimum** (the least
+  disturbed run). Absolute values are only comparable within one table.
+* **skia-before** is the shim as of `609a1c4` (before this work), loaded from a compiled
+  root: its `.zo` files for `unsafe/{cairo,pango,png,jpeg}-skia.rkt` and `skia.rkt` in a
+  scratch directory (touched to be newer than the sources) and
+  `PLTCOMPILEDROOTS=<dir>:same`. Same process, same inputs, only the shim differs.
+* Racket-level profiles: profile-lib cannot sample inside `dc.rkt`'s atomic `with-cr`
+  sections, so all shim time used to show up as `dc.rkt` self time (the earlier "draw-text
+  15% self"). For profiling only, a copy of `dc.rkt` whose `with-cr*` does not enter atomic
+  mode was compiled into another scratch compiled root (the checkout was not touched).
+  racket/gui profiles use `profile/sampler` on the main thread **and** a custodian that owns
+  the frame, so the eventspace handler and the skia platform's render thread are sampled.
+* Native time: macOS `sample` on the same workloads in a loop, classified by the module at
+  the top of the stack (libSkiaSharp, Racket code, the Racket runtime's C code — mostly GC —,
+  malloc).
+* FFI crossing: a Skia call through Racket CS's FFI costs 10–20 ns (`sk_paint_set_color` 10,
+  `sk_path_line_to` 18); a struct argument allocated per call (`make-sk_rect`) 40, an
+  `sk_matrix44` 77.
+
+### Where the time goes
+
+Share of CPU time by layer (Racket-level shares from the non-atomic profiles; native shares
+from `sample`), **before** the changes below; "shim" = `cairo-skia.rkt`/`pango-skia.rkt`
+Racket code, FFI calls included (they are 10–20 ns each and not separable in the profile).
+
+| workload | wxme/snips | racket/class + contracts | dc.rkt | other racket/draw | shim | native Skia | platform wx/skia+common | GC/runtime C |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| typing into `text%` (headless, all threads) | 28% | 29% | 15% | 9% | 8% | ~3% | 6% | ~6% |
+| paging a 400-line editor (headless) | 17% | 16% | 26% | 12% | 18% | ~45%* | 2% | ~5% |
+| canvas: 1500 rects + 150 texts (headless) | – | 36% | 12% | 16% | 25% | ~6% (+10% malloc) | 1% | ~4% |
+| 5000 `draw-rectangle`s (racket/draw) | – | ~45% | ~10% | ~5% | ~40% | 10% (+15% malloc) | – | 3% |
+| 2000 per-char `draw-text` | – | 6% | ~50% | 11% (`emoji?`) | 21% | 43%* | – | 6% |
+| scaled `draw-bitmap`, 400x300 `draw-bitmap` | – | – | – | – | <2% | 99% | – | <1% |
+| PNG read 800x600 | – | – | – | 26% (`install-bytes-rows`) | 63% (`create-png-reader`) | 4% | – | – |
+
+\* `sample` and the Racket profiler measure different things (native vs. Racket frames);
+where Skia's share is large the Racket shares are of the remaining time. The render thread
+itself is cheap: rendering the view tree and presenting is 1–3.5% (`wx/skia`), the IOSurface
+copy ~1%; there is no platform hot spot. Most of the GUI time is upstream code (wxme,
+racket/class dispatch, `dc.rkt`), identical on both backends.
+
+### What changed (each measured before/after)
+
+| change (commit) | why (profile) | effect (CPU ms, this machine) |
 | --- | --- | --- |
-| all 13 compare scenes, one pass | 8.1 | 7.3 |
-| 2000 `draw-text` (per character) | 36 | 13 |
-| 2000 `draw-text` (combined) | 30 | 23 |
-| 20000 `get-text-extent` | 10 | 10 |
-| 5000 smoothed ellipses | 277 | 46 |
-| 5000 dashed lines (width 3) | 799 | 241 |
-| 5000 `draw-bitmap` 64×64 | 23 | 27 |
-| 2000 scaled (1.7×) `draw-bitmap` 64×64 | 31 | 149 |
-| 20 `save-file` PNG 800×600 | 315 | 296 |
-| pict + 2htdp/image + plot 2D/3D script | 136 | 79 |
+| rectangles through `sk_canvas_draw_rect` when the device path is a rectangle (fills and undashed strokes) | `drawPath` of a 30x20 AA rect costs 568 ns in Skia, `drawRect` 269; strokes 596 vs 217 | rects 41 → 29 (native 27) |
+| strokes in device space with the pen scaled when the CTM is a uniform scale + translation (no path clone/transform/canvas matrix) | stroke was 1.6–2.0 µs per rect vs 0.74 in Cairo | lines 36 → 28, dashes 179 → 133 |
+| glyph runs written straight into the text blob (`alloc_run_pos_h`), no intermediate lists, no per-draw font edging change, no canvas matrix under a translation; one blob builder per context | per-char text: glyph list building and `reverse` ~15% | per-char text 14.6 → 8.9 (native 8.0); varied 22 → 14 |
+| solid source changed in place when only the gstate holds it; flonum `argb`; scratch `sk_rect`/`sk_matrix44` per context | `set-source-color!`, `argb`, `make-sk_matrix44` in every profile | a few % everywhere |
+| one shared `sk_image` per image surface instead of a pixmap+image per draw | per-draw wrapping visible in `draw-bitmap` | bitmap-64 38 → 27 (native 34) |
+| **scaled images reused**: a bitmap drawn scaled again with the same scale/filter/AA/phase composites a cached scaled copy 1:1, valid while the source's pixels equal a copy (memcmp) | Skia bilinear ~4.7 ns/px vs pixman ~1.4 (99% native Skia) | scaled 49 → 20 (native 29); **scaled smoothed 139 → 21 (native 42)** |
+| translate/scale/rotate by 0/1/0 skip the matrix arithmetic | racket/draw resets the matrix on every clip/transform | small |
+| PNG reading: fixnum/unsafe compositing loop instead of generic arithmetic + `list-ref` per channel | `create-png-reader` 63% self | png-read 228 → 74 (native 71) |
+
+### Before / after
+
+Measured 2026-09-25: `racket skia-perf.rkt --compare 5 -r 5` (draw) and `--compare 5 -r 3`
+(racket/gui, headless host); process CPU ms, minimum of 5 rounds.
+
+| workload | native (Cairo/Pango) | skia-before | skia |
+| --- | --- | --- | --- |
+| text-per-char-2000 | 8.0 | 14.6 | 8.9 |
+| text-combined-2000 | 30.4 | 30.6 | 21.5 |
+| text-extent-20000 | 10.3 | 13.3 | 10.9 |
+| text-varied-2000 | 12.8 | 22.0 | 14.3 |
+| text-fonts-2000 | 251.3 | 271.1 | 200.4 |
+| rects-colors-5000 | 27.3 | 41.3 | 29.4 |
+| ellipses-smoothed-5000 | 345.5 | 63.5 | 47.3 |
+| lines-1px-5000 | 99.6 | 36.2 | 27.9 |
+| dashed-lines-5000 | 281.4 | 178.8 | 133.4 |
+| polygon-smoothed-2000 | 107.6 | 25.3 | 17.6 |
+| bitmap-64-5000 | 33.5 | 37.8 | 27.4 |
+| bitmap-400x300-500 | 26.1 | 39.4 | 30.1 |
+| bitmap-composite-900x700-50 | 11.3 | 19.0 | 14.5 |
+| bitmap-scaled-2000 | 29.3 | 49.1 | 19.7 |
+| bitmap-scaled-smoothed-2000 | 41.6 | 139.0 | 20.6 |
+| bitmap-section-2000 | 10.0 | 16.5 | 11.6 |
+| argb-get+set-800x600-10 | 82.8 | 91.3 | 67.0 |
+| png-write-800x600-10 | 342.3 | 259.3 | 202.1 |
+| png-read-800x600-10 | 70.8 | 228.2 | 74.0 |
+| pict-scene | 16.0 | 11.0 | 8.9 |
+| htdp-scene | 8.2 | 5.7 | 6.0 |
+| plot-2d | 16.4 | 6.9 | 6.0 |
+| plot-3d | 78.8 | 34.1 | 28.2 |
+
+| workload (racket/gui skia platform, headless) | racket/draw on Cairo | skia-before | skia |
+| --- | --- | --- | --- |
+| gui-canvas-30 | 284.7 | 292.6 | 264.1 |
+| gui-typing-600 | 36.6 | 41.9 | 41.5 |
+| gui-scroll-40 | 19.0 | 24.4 | 22.3 |
+
+### What remains, and whose it is
+
+* **1:1 bitmap compositing** (400x300 30 vs 26, 900x700 canvas composite 14.5 vs 11.3):
+  99% inside libSkiaSharp's raster pipeline; nothing left in the shim. Owner: the GPU branch
+  (compositing on the GPU) or a libSkiaSharp build with a faster CPU blitter.
+* **First scaled draw** of a bitmap at a new scale/phase still pays Skia's sampling. Same owner.
+* **Text**: per-character `draw-text` is at parity; the rest of its time is upstream:
+  `dc.rkt`'s `do-text` self time and `emoji?` (`private/emoji.rkt:24`, a hash lookup per
+  character from `dc.rkt:1759`, 10–17% of text workloads). Upstream-friendly change: cache the
+  emoji flag in the per-character `layout-info` vector that `do-text` already keeps
+  (dc.rkt:1716), or skip the lookup for code points below U+00A9 (no emoji there). Owner:
+  upstream racket/draw.
+* **racket/class dispatch** (`find-method/who`, `object-ref/unwrap`: 10–30% of every GUI
+  profile) and **wxme** (`refresh`, `get-extent`, `mline` sums) dominate typing and scrolling
+  on both backends. Upstream-friendly changes: `send`s with a known class in `dc.rkt`/wxme hot
+  loops could use `send-generic`/`generic` objects, and `find-or-create-brush` +
+  `make-object color%` per brush (the guibench canvas pattern) could reuse the immutable color.
+  Owner: upstream racket/draw, racket/gui (wxme), racket/class.
+* **PNG read**: remaining cost is `bitmap.rkt`'s `install-bytes-rows` (upstream, shared with
+  the native backend).
+* **GUI**: headless, the skia platform with the Skia backend is now 7% faster than with Cairo
+  on the canvas and 12–17% slower on typing/scrolling, where the difference is the
+  per-character text path above (upstream) and `pango_cairo_show_glyph_string`.
+* Live macOS runs: not repeated here (headless only, see Method); the host is not a hot spot.
+  A crash seen during the live runs is reported to racket-gui (see issue #3).
+
+Notes for the GPU branch: `surface-shared-image` and the scaled-image reuse assume CPU raster
+surfaces (`surface-pixels`, `sk_surface_new_raster_direct`, `memcmp` of pixels); both are
+reached only for image surfaces with pixels, so a GPU-backed surface must keep
+`surface-pixels` #f (or skip `scaled-image-for`) and leave `shared-image` unset. The drawing
+fast paths (`draw-device-path!`, `m-uniform-scale`, glyph runs) do not touch surface plumbing.
 
 ## Rebasing on upstream
 
