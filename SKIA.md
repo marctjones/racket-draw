@@ -65,13 +65,19 @@ are now tiny selector modules. The original bodies moved, unmodified, to `*-nati
     canvas right before drawing (so several `cairo_t`s can share a surface, and
     `cairo_reset_clip` is just an empty list: the canvas is restored to its base save count).
   * Fills draw the device path with an identity canvas matrix; strokes and text draw in user
-    space with the canvas matrix set to the CTM, so pens transform as in Cairo.
+    space with the canvas matrix set to the CTM, so pens transform as in Cairo. When the CTM
+    only scales uniformly and translates (racket/draw's usual case, including a backing
+    scale), strokes draw the device path with the pen scaled instead, and text under a pure
+    translation draws without a canvas matrix; a fill or undashed stroke whose device path is
+    a rectangle uses `drawRect` (see Performance).
   * Image surfaces are raster Skia surfaces over malloc'd **premultiplied BGRA** memory, which
     is Cairo's native-endian ARGB32 on little-endian machines; `cairo_image_surface_get_data`,
     `_stride`, `_width`, `_height`, `_format`, `flush` and `mark_dirty` behave as bitmap.rkt
     expects (it reads and writes the pixels directly). A8 and RGB24 are supported; sources are
-    wrapped as `sk_image`s that share the pixels (copied when drawing a surface onto itself or
-    into a recording). Sizes over Cairo's 32767 limit give an error status.
+    wrapped as `sk_image`s that share the pixels, made once per surface (copied when drawing a
+    surface onto itself or into a recording). A bitmap drawn scaled again with the same scale,
+    filter and sub-pixel phase reuses its scaled image (see Performance). Sizes over Cairo's
+    32767 limit give an error status.
   * Patterns (solid, surface with matrix/extend/filter, linear, radial with color stops)
     become `sk_shader`s. `cairo_mask` treats the mask as coverage like Cairo (SOURCE and CLEAR
     lerp with the destination). Paints of a surface source are limited to the source's extent
@@ -177,7 +183,14 @@ Pango 1.50 + FreeType, fonts-dejavu; `racket-skia/bench-linux`), 2026-09-25:
 * Surfaces created by libcairo (foreign `cairo_surface_t` pointers) are rejected with a clear
   error.
 * Emoji use CoreText and so render only on Mac OS and iOS (as with the native backend).
-* Scaled, filtered bitmap drawing is slower than Cairo's (Skia's software bilinear pipeline).
+* Scaled bitmap drawing: the first draw of a bitmap at a given scale and sub-pixel phase
+  goes through Skia's software sampling, ~3x slower per pixel than pixman (bilinear);
+  repeated draws reuse the scaled image (see Performance). With nearest sampling
+  ('unsmoothed), the first (direct) draw and the reused ones can differ by one source row or
+  column where float rounding lands on a sample boundary (0.12% of the pixels of a test
+  scene). A reused entry keeps a copy of the source's pixels and the scaled image (at most
+  128 entries / 32 MB in all, sources up to 4 MB, results up to 1M pixels); the per-source
+  state lives in the source surface and goes away with it.
 
 ## Upstream files touched
 
@@ -194,7 +207,8 @@ Only these existing upstream files differ from upstream (`efefd7c`):
 `gradient.rkt`, `font.rkt`, `font-dir.rkt`, `emoji.rkt`, `brush.rkt`, `cairo-lib.rkt`,
 `glib.rkt`, `libs.rkt` and all other upstream files are unchanged. New files:
 `unsafe/{select,skia-config,skia,cairo-skia,pango-skia,png-skia,jpeg-skia}.rkt`, `fonts/*`,
-`draw-test/tests/racket/draw/skia-compare.rkt`, and this file.
+`draw-test/tests/racket/draw/skia-compare.rkt`, `draw-test/tests/racket/draw/skia-perf.rkt`,
+and this file.
 
 ## Tests
 
