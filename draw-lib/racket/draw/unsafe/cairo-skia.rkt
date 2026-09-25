@@ -255,11 +255,11 @@
 (define UNBOUNDED 4194304.0)
 
 (struct surface (ptr
-                 kind            ; 'image 'recording 'pdf 'dead
+                 kind            ; 'image 'recording 'pdf 'gpu 'dead
                  format          ; CAIRO_FORMAT_*
                  width height stride
-                 [pixels #:mutable] ; malloc'd raw memory (image surfaces)
-                 [sk #:mutable]      ; sk_surface (image) or #f
+                 [pixels #:mutable] ; malloc'd raw memory (image surfaces; #f for 'gpu)
+                 [sk #:mutable]      ; sk_surface (image, gpu) or #f
                  [canvas #:mutable]
                  [base-count #:mutable]
                  [applied-clip #:mutable] ; the clip list last installed on `canvas`
@@ -383,7 +383,11 @@
     [(recording)
      (sk_picture_recorder_delete (surface-recorder s))]
     [(pdf)
-     (pdf-finish! s)])
+     (pdf-finish! s)]
+    [(gpu)
+     (when (surface-sk s) (sk_surface_unref (surface-sk s)))
+     (define sh (surface-prop s 'shadow))
+     (when sh (free sh) (surface-prop-set! s 'shadow #f))])
   (set-surface-sk! s #f)
   (set-surface-pixels! s #f)
   (set-surface-canvas! s #f)
@@ -428,6 +432,76 @@
        (set-surface-shared-image! s img))
      img]))
 
+
+;; ------------------------------------------------------------------------
+;; GPU surfaces: a Ganesh (GPU) SkSurface made by the platform (racket/gui's window
+;; backing store), never by bitmap%. Drawing works as on an image surface; everything
+;; that needs CPU pixels goes through an explicit, counted and timed readback
+;; (`gpu-readback!`), cached until the surface is drawn to again.
+
+(define (make-gpu-surface ctx w h)
+  (define sk (and sk_surface_new_render_target
+                  (positive? w) (positive? h)
+                  (sk_surface_new_render_target ctx #t
+                                                (format->imageinfo CAIRO_FORMAT_ARGB32 w h)
+                                                0 GR_SURFACE_ORIGIN_TOP_LEFT #f #f)))
+  (and sk
+       (let ([canvas (sk_surface_get_canvas sk)])
+         (sk_canvas_clear canvas 0)
+         (define s
+           (register-surface!
+            (surface (make-handle 'cairo_surface_t) 'gpu CAIRO_FORMAT_ARGB32
+                     w h (* 4 w) #f sk canvas (sk_canvas_get_save_count canvas)
+                     '() 1 #f #f #f #f #f #f)))
+         (surface-prop-set! s 'gpu-context ctx)
+         (surface-prop-set! s 'generation 0)
+         s)))
+
+(define (gpu-surface? s) (eq? (surface-kind s) 'gpu))
+(define (gpu-touch! s)
+  (surface-prop-set! s 'generation (add1 (surface-prop s 'generation 0))))
+
+;; readback statistics: (vector count total-ms bytes)
+(define readback-stats (vector 0 0.0 0))
+
+;; The surface's pixels in CPU memory (premultiplied BGRA, stride 4w), or #f.
+;; Valid until the next readback of this surface.
+(define (gpu-readback! s)
+  (define gen (surface-prop s 'generation 0))
+  (cond
+    [(and (surface-prop s 'shadow) (eqv? gen (surface-prop s 'shadow-generation)))
+     (surface-prop s 'shadow)]
+    [else
+     (define t0 (current-inexact-monotonic-milliseconds))
+     (define w (surface-width s))
+     (define h (surface-height s))
+     (define sh (or (surface-prop s 'shadow)
+                    (let ([p (malloc (max 4 (* 4 w h)) 'raw)])
+                      (surface-prop-set! s 'shadow p)
+                      p)))
+     (define ok? (sk_surface_read_pixels (surface-sk s) (format->imageinfo CAIRO_FORMAT_ARGB32 w h)
+                                         sh (* 4 w) 0 0))
+     (vector-set! readback-stats 0 (add1 (vector-ref readback-stats 0)))
+     (vector-set! readback-stats 1 (+ (vector-ref readback-stats 1)
+                                      (- (current-inexact-monotonic-milliseconds) t0)))
+     (vector-set! readback-stats 2 (+ (vector-ref readback-stats 2) (* 4 w h)))
+     (cond
+       [ok? (surface-prop-set! s 'shadow-generation gen) sh]
+       [else (surface-prop-set! s 'shadow-generation #f) #f])]))
+
+;; An sk_image of any bitmap-like source surface `s` for drawing into target `t`
+;; (caller unrefs), or #f. A GPU source drawn into a GPU target is a texture snapshot;
+;; into anything else, a raster copy of its read-back pixels.
+(define (source-image s t copy?)
+  (cond
+    [(gpu-surface? s)
+     (cond
+       [(gpu-surface? t) (sk_surface_new_image_snapshot (surface-sk s))]
+       [else
+        (define px (gpu-readback! s))
+        (and px (sk_image_new_raster_copy (format->imageinfo CAIRO_FORMAT_ARGB32 (surface-width s) (surface-height s))
+                                          px (* 4 (surface-width s))))])]
+    [else (surface-image s copy?)]))
 
 ;; ------------------------------------------------------------------------
 ;; Patterns
@@ -539,6 +613,7 @@
   (when (and (eq? (surface-kind s) 'pdf) (not (surface-canvas s)) (surface-recorder s))
     (pdf-begin-page! s))
   (define canvas (surface-canvas s))
+  (when (eq? (surface-kind s) 'gpu) (gpu-touch! s))
   (when canvas
     (define clip (gstate-clip (cr-gs c)))
     (unless (eq? clip (surface-applied-clip s))
@@ -555,7 +630,7 @@
 (define (clip-device-bounds c)
   (define s (cr-target c))
   (define-values (l0 t0 r0 b0)
-    (if (and (surface-bounded? s) (eq? (surface-kind s) 'image))
+    (if (and (surface-bounded? s) (memq (surface-kind s) '(image gpu)))
         (values 0.0 0.0 (fl (surface-width s)) (fl (surface-height s)))
         (let ([e (surface-extents s)])
           (if e
@@ -675,14 +750,15 @@
      (define s (pattern-surface p))
      (define tile (extend->tile (pattern-extend p)))
      (case (surface-kind s)
-       [(image)
-        (and (surface-pixels s)
+       [(image gpu)
+        (and (or (surface-pixels s) (gpu-surface? s))
              (positive? (surface-width s))
              (positive? (surface-height s))
-             (let ([img (surface-image s (need-image-copy? c s))])
-               (begin0
-                 (sk_image_make_shader img tile tile (filter->sampling (pattern-filter p)) local)
-                 (sk_image_unref img))))]
+             (let ([img (source-image s (cr-target c) (need-image-copy? c s))])
+               (and img
+                    (begin0
+                      (sk_image_make_shader img tile tile (filter->sampling (pattern-filter p)) local)
+                      (sk_image_unref img)))))]
        [(recording)
         (define pic (recording-picture! s))
         (define ext (surface-extents s))
@@ -1021,7 +1097,7 @@
                             (if ink
                                 (vector (vector-ref ink 0) (vector-ref ink 1) (vector-ref ink 2) (vector-ref ink 3))
                                 (vector 0.0 0.0 0.0 0.0)))]
-             [(image) (vector 0.0 0.0 (fl (surface-width s)) (fl (surface-height s)))]
+             [(image gpu) (vector 0.0 0.0 (fl (surface-width s)) (fl (surface-height s)))]
              [else #f]))
          (and r
               (cons r (m-mul (or (m-invert (pattern-matrix src)) identity-m) (gstate-source-ctm g)))))))
@@ -1034,17 +1110,18 @@
   (define src (gstate-source g))
   (define s (pattern-surface src))
   (and ext
-       (eq? (surface-kind s) 'image)
-       (surface-pixels s)
+       (or (and (eq? (surface-kind s) 'image) (surface-pixels s))
+           (gpu-surface? s))
        (positive? (surface-width s)) (positive? (surface-height s))
        (let ([D (cdr ext)])
          (and (zero? (m-yx D)) (zero? (m-xy D))
               (positive? (m-xx D)) (positive? (m-yy D))
               (let* ([paint (cr-paint c)]
-                     [img (surface-image s (need-image-copy? c s))]
                      [w (fl (surface-width s))]
                      [h (fl (surface-height s))]
-                     [dst (cr-scratch-rect c)])
+                     [dst (cr-scratch-rect c)]
+                     ;; a CPU image into a GPU surface: copy only the visible part
+                     [gpu-part? (and (gpu-surface? (cr-target c)) (eq? (surface-kind s) 'image))])
                 (sk_paint_reset paint)
                 (sk_paint_set_antialias paint (not (= (gstate-antialias g) CAIRO_ANTIALIAS_NONE)))
                 (sk_paint_set_blendmode paint (op->blend (gstate-op g)))
@@ -1054,6 +1131,7 @@
                 (define sampling (filter->sampling (pattern-filter src)))
                 (define scaled
                   (and (not (and (fl= (m-xx D) 1.0) (fl= (m-yy D) 1.0)))
+                       (eq? (surface-kind s) 'image)
                        (not (recording-target? c))
                        (= (gstate-op g) CAIRO_OPERATOR_OVER)
                        (not (need-image-copy? c s))
@@ -1066,15 +1144,52 @@
                    (sk_canvas_draw_image canvas (scaled-image scaled)
                                          (flfloor l) (flfloor t) nearest-sampling paint)
                    (end-atomic)]
+                  [gpu-part?
+                   (define-values (img src-rect dst-rect) (gpu-target-image-part c s D l t r b))
+                   (when img
+                     (sk_canvas_draw_image_rect canvas img src-rect dst-rect sampling paint)
+                     (sk_image_unref img))]
                   [else
-                   (set-sk_rect-left! dst l)
-                   (set-sk_rect-top! dst t)
-                   (set-sk_rect-right! dst r)
-                   (set-sk_rect-bottom! dst b)
-                   (sk_canvas_draw_image_rect canvas img #f dst sampling paint)])
-                (sk_image_unref img)
+                   (define img (source-image s (cr-target c) (need-image-copy? c s)))
+                   (when img
+                     (set-sk_rect-left! dst l)
+                     (set-sk_rect-top! dst t)
+                     (set-sk_rect-right! dst r)
+                     (set-sk_rect-bottom! dst b)
+                     (sk_canvas_draw_image_rect canvas img #f dst sampling paint)
+                     (sk_image_unref img))])
                 (when (recording-target? c) (note-ink! c l t r b))
                 #t)))))
+
+;; A CPU image drawn into a GPU surface is uploaded when the GPU work is flushed, so it
+;; must be a copy; copy (and upload) only the part inside the clip, not the whole image
+;; (a canvas's backing store is most of a window, and a keystroke repaints a few lines).
+;; Returns (values image src-rect dst-rect); image is #f when nothing is visible.
+(define (gpu-target-image-part c s D l t r b)
+  (define-values (cl ct cr* cb)
+    (let ([v (call-with-values (lambda () (clip-device-bounds c)) list)])
+      (if (= (length v) 4) (apply values v) (values 0.0 0.0 0.0 0.0))))
+  (define sx (m-xx D))
+  (define sy (m-yy D))
+  (define sw (surface-width s))
+  (define sh (surface-height s))
+  ;; visible part in source pixels, outset by one pixel for filtering
+  (define x0 (max 0 (sub1 (exact-floor (/ (- (max l cl) l) sx)))))
+  (define y0 (max 0 (sub1 (exact-floor (/ (- (max t ct) t) sy)))))
+  (define x1 (min sw (add1 (exact-ceiling (/ (- (min r cr*) l) sx)))))
+  (define y1 (min sh (add1 (exact-ceiling (/ (- (min b cb) t) sy)))))
+  (cond
+    [(or (>= x0 x1) (>= y0 y1)) (values #f #f #f)]
+    [(and (= x0 0) (= y0 0) (= x1 sw) (= y1 sh))
+     (values (surface-image s #t) #f (make-sk_rect l t r b))]
+    [else
+     (define stride (surface-stride s))
+     (define img (sk_image_new_raster_copy (format->imageinfo (surface-format s) (- x1 x0) (- y1 y0))
+                                           (ptr-add (surface-pixels s)
+                                                    (+ (* y0 stride)
+                                                       (* x0 (if (= (surface-format s) CAIRO_FORMAT_A8) 1 4))))
+                                           stride))
+     (values img #f (make-sk_rect (+ l (* x0 sx)) (+ t (* y0 sy)) (+ l (* x1 sx)) (+ t (* y1 sy))))]))
 
 ;; ------------------------------------------------------------------------
 ;; Reused scaled images
@@ -1847,7 +1962,8 @@
   (define s (->surface s-in))
   (define n (* (surface-stride s) (surface-height s)))
   (define bstr (make-bytes n))
-  (when (surface-pixels s) (memcpy bstr (surface-pixels s) n))
+  (define px (if (gpu-surface? s) (gpu-readback! s) (surface-pixels s)))
+  (when px (memcpy bstr px n))
   bstr)
 (define/pp (cairo_image_surface_get_data* s-in) (surface-pixels (->surface s-in)))
 (define/pp (cairo_image_surface_get_width s-in) (surface-width (->surface s-in)))
@@ -1882,7 +1998,7 @@
 (define/pp (cairo_push_group c)
   (define base (cr-target c))
   (define s (case (surface-kind base)
-              [(image) (make-image-surface CAIRO_FORMAT_ARGB32 (surface-width base) (surface-height base))]
+              [(image gpu) (make-image-surface CAIRO_FORMAT_ARGB32 (surface-width base) (surface-height base))]
               [else (make-recording-surface (surface-extents base))]))
   (cairo_save c)
   (set-cr-groups! c (cons (cons base (length (cr-saves c))) (cr-groups c)))
@@ -2221,3 +2337,11 @@
            recording-target? note-ink!
            make-image-surface surface-release! decode-image-bytes
            surface-pixels surface-stride surface-width surface-height ->surface))
+
+;; ------------------------------------------------------------------------
+;; GPU surfaces, for the platform (racket/gui's skia windows); see "skia-gpu.rkt"
+
+(module+ gpu
+  (provide make-gpu-surface gpu-surface? gpu-readback! readback-stats
+           surface-sk surface-width surface-height ->surface surface-release!
+           gpu-touch!))

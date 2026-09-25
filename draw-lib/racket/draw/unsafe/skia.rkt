@@ -352,6 +352,34 @@
   [sk_textblob_builder_make (_fun _pointer -> _pointer)]
   [sk_textblob_unref (_fun _pointer -> _void)])
 
+;; ---------------------------------------------------------------- GPU (Ganesh)
+;; Looked up lazily: a libSkiaSharp built without GPU support simply has no GPU path.
+(define-syntax-rule (defsk-optional* [name type] ...)
+  (begin (define name (get-ffi-obj 'name skia-lib type (lambda () #f))) ...))
+(defsk-optional*
+  [gr_direct_context_make_metal (_fun _pointer _pointer -> _pointer)]
+  [gr_direct_context_flush_and_submit (_fun _pointer _stdbool -> _void)]
+  [gr_direct_context_flush (_fun _pointer -> _void)]
+  [gr_direct_context_submit (_fun _pointer _stdbool -> _stdbool)]
+  [gr_direct_context_is_abandoned (_fun _pointer -> _stdbool)]
+  [gr_direct_context_get_resource_cache_usage (_fun _pointer _pointer _pointer -> _void)]
+  [gr_direct_context_set_resource_cache_limit (_fun _pointer _size -> _void)]
+  [gr_direct_context_purge_unlocked_resources (_fun _pointer _stdbool -> _void)]
+  [gr_direct_context_free_gpu_resources (_fun _pointer -> _void)]
+  [gr_recording_context_max_render_target_size (_fun _pointer -> _int)]
+  ;; gr_mtl_textureinfo_t is one pointer (the MTLTexture)
+  [gr_backendrendertarget_new_metal (_fun _int _int (_ptr i _pointer) -> _pointer)]
+  [gr_backendrendertarget_delete (_fun _pointer -> _void)]
+  ;; (context backend-render-target origin colortype colorspace props)
+  [sk_surface_new_backend_render_target (_fun _pointer _pointer _int _int _pointer _pointer -> _pointer)]
+  ;; (context budgeted? info samples origin props mips?)
+  [sk_surface_new_render_target (_fun _pointer _stdbool _sk_imageinfo-pointer _int _int _pointer _stdbool -> _pointer)]
+  [sk_surface_new_image_snapshot (_fun _pointer -> _pointer)]
+  [sk_surface_draw (_fun _pointer _pointer _float _float _pointer -> _void)]
+  [sk_surface_read_pixels (_fun _pointer _sk_imageinfo-pointer _pointer _size _int _int -> _stdbool)]
+  [sk_image_is_texture_backed (_fun _pointer -> _stdbool)])
+(define GR_SURFACE_ORIGIN_TOP_LEFT 0)
+
 ;; ---------------------------------------------------------------- helpers
 (define (sk-string->string s)
   (define b (sk_string_get_c_str s))
