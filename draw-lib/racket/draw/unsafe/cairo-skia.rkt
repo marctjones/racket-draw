@@ -504,32 +504,92 @@
     [else (surface-image s copy?)]))
 
 ;; Runs `thunk` with everything drawn to GPU surface `s` limited to the device rectangle
-;; l t r b (integers). An ordinary clip is not enough on the GPU: Ganesh drops a clip that
-;; contains a draw's bounds, and its anti-aliasing of some curved shapes (e.g. a rounded
-;; rectangle's corners) touches a pixel just outside those bounds. When part of a retained
-;; frame is repainted, such a pixel outside the repainted part would be painted again on
-;; every repaint. So the rectangle is installed as a clip Ganesh cannot prove redundant
-;; (it has a second, empty contour outside the surface), which it always applies; inside
-;; the rectangle, pixels are exactly as without it.
-(define (call-with-gpu-clip s l t r b thunk)
-  (define canvas (surface-canvas s))
-  (define old-base (surface-base-count s))
-  (sk_canvas_restore_to_count canvas old-base)
-  (sk_canvas_save canvas)
-  (define p (sk_path_new))
-  (sk_path_add_rect p (sk-rect l t r b) 0)
-  (sk_path_add_rect p (sk-rect -4.0 -4.0 -2.0 -2.0) 0)
-  (sk_canvas_clip_path_with_operation canvas p SK_CLIP_INTERSECT #f)
-  (sk_path_delete p)
-  (set-surface-base-count! s (sk_canvas_get_save_count canvas))
-  (set-surface-applied-clip! s '())
+;; l t r b (integers), for repainting part of a retained frame. A clip alone is not enough on
+;; the GPU: Ganesh drops a clip that contains a draw's bounds, and its analytic anti-aliasing
+;; of some curved shapes (e.g. a rounded rectangle's corners) touches a pixel just outside
+;; those bounds, which would then be painted again on every partial repaint. So the pixels
+;; in a ring of GPU-RING pixels around the rectangle are copied (on the GPU) before `thunk`
+;; and copied back after it, exactly (SRC, nearest, integer offsets).
+;; (Alternatives that were measured: a clip Ganesh cannot prove redundant is applied with the
+;; stencil buffer, which on the iOS simulator made later draws into a CAMetalLayer drawable
+;; disappear; an anti-aliased such clip, or a bounded saveLayer, changes the rasterization
+;; inside the rectangle, so a partial repaint no longer equals a full one.)
+(define GPU-RING 2)
+(define (call-with-gpu-clip s l0 t0 r0 b0 thunk)
+  (define l (exact-floor l0))
+  (define t (exact-floor t0))
+  (define r (exact-ceiling r0))
+  (define b (exact-ceiling b0))
+  ;; like racket/draw's entry points, the shim's own work runs in atomic mode
+  (start-atomic)
+  (define saved+paint (save-gpu-ring s l t r b))
+  (end-atomic)
   (dynamic-wind
    void
    thunk
    (lambda ()
-     (sk_canvas_restore_to_count canvas old-base)
-     (set-surface-base-count! s old-base)
-     (set-surface-applied-clip! s '()))))
+     (start-atomic)
+     (restore-gpu-ring s l t r b saved+paint)
+     (end-atomic))))
+
+(define (save-gpu-ring s l t r b)
+  (define canvas (surface-canvas s))
+  (define W (surface-width s))
+  (define H (surface-height s))
+  (define ol (max 0 (- l GPU-RING)))
+  (define ot (max 0 (- t GPU-RING)))
+  (define or* (min W (+ r GPU-RING)))
+  (define ob (min H (+ b GPU-RING)))
+  (define rw (- or* ol))
+  (define rh (- ob ot))
+  (define paint (sk_paint_new))
+  (sk_paint_set_blendmode paint SK_BLEND_SRC)
+  (define saved
+    (and (> rw 0) (> rh 0)
+         (let ([sv (sk_surface_new_render_target (surface-prop s 'gpu-context) #t
+                                                 (format->imageinfo CAIRO_FORMAT_ARGB32 rw rh)
+                                                 0 GR_SURFACE_ORIGIN_TOP_LEFT #f #f)])
+           (when sv
+             (define img (sk_surface_new_image_snapshot (surface-sk s)))
+             (sk_canvas_draw_image_rect (sk_surface_get_canvas sv) img
+                                        (sk-rect ol ot or* ob) (sk-rect 0 0 rw rh)
+                                        nearest-sampling paint)
+             (sk_image_unref img))
+           sv)))
+  (cons saved paint))
+
+(define (restore-gpu-ring s l t r b saved+paint)
+  (define canvas (surface-canvas s))
+  (define saved (car saved+paint))
+  (define paint (cdr saved+paint))
+  (define W (surface-width s))
+  (define H (surface-height s))
+  (define ol (max 0 (- l GPU-RING)))
+  (define ot (max 0 (- t GPU-RING)))
+  (define or* (min W (+ r GPU-RING)))
+  (define ob (min H (+ b GPU-RING)))
+  (let ()
+     (sk_canvas_restore_to_count canvas (surface-base-count s))
+     (set-surface-applied-clip! s (gensym))
+     (when saved
+       (define img (sk_surface_new_image_snapshot saved))
+       (sk_canvas_save canvas)
+       (sk_canvas_reset_matrix canvas)
+       ;; the ring: above, below, left and right of the rectangle
+       (for ([strip (in-list (list (vector ol ot or* t) (vector ol b or* ob)
+                                   (vector ol t l b) (vector r t or* b)))])
+         (define-values (x0 y0 x1 y1) (values (vector-ref strip 0) (vector-ref strip 1)
+                                              (vector-ref strip 2) (vector-ref strip 3)))
+         (when (and (< x0 x1) (< y0 y1))
+           (sk_canvas_draw_image_rect canvas img
+                                      (sk-rect (- x0 ol) (- y0 ot) (- x1 ol) (- y1 ot))
+                                      (sk-rect x0 y0 x1 y1)
+                                      nearest-sampling paint)))
+       (sk_canvas_restore canvas)
+       (sk_image_unref img)
+       (sk_surface_unref saved)
+       (gpu-touch! s))
+     (sk_paint_delete paint)))
 
 ;; ------------------------------------------------------------------------
 ;; Patterns

@@ -30,6 +30,7 @@
          ;; drawing onto a platform render target (e.g. a CAMetalLayer drawable)
          wrap-metal-texture
          render-target-canvas
+         read-surface-argb
          release-render-target
          draw-gpu-bitmap!
          draw-raster-pixels!
@@ -117,6 +118,14 @@
          (gr_backendrendertarget_delete rt))))
 
 (define (render-target-canvas sk) (sk_surface_get_canvas sk))
+
+;; (list a r g b), premultiplied, of pixel x, y of an sk_surface (e.g. a render target over
+;; a drawable, for tests), or #f if it cannot be read
+(define (read-surface-argb sk x y)
+  (define b (make-bytes 4))
+  (and (sk_surface_read_pixels sk (make-sk_imageinfo #f 1 1 SK_COLORTYPE_BGRA8888 SK_ALPHATYPE_PREMUL)
+                               b 4 x y)
+       (list (bytes-ref b 3) (bytes-ref b 2) (bytes-ref b 1) (bytes-ref b 0))))
 (define (release-render-target sk) (sk_surface_unref sk))
 
 ;; Draws a gpu-bitmap's pixels (device pixels, unscaled) at device position x, y.
