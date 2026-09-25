@@ -10,6 +10,7 @@
 ;; PNG writer here (Skia cannot write 1-bit PNGs). Gamma chunks are ignored.
 (require ffi/unsafe
          file/gzip
+         racket/unsafe/ops
          "skia.rkt"
          "../private/utils.rkt")
 
@@ -127,6 +128,9 @@
                              (list (sample 0) (sample 1) (sample 2))]
                             [else #f]))))
                  '(255 255 255)))
+  (define bg-r (car bg))
+  (define bg-g (cadr bg))
+  (define bg-b (caddr bg))
   (define rows
     (for/vector #:length h ([j (in-range h)])
       (define row (make-bytes stride))
@@ -141,15 +145,30 @@
          out]
         [alpha? row]
         [else
+         ;; composite over the background (the bytes are unpremultiplied RGBA); the
+         ;; indices stay within `row` and `out`, whose sizes are fixed above
          (define out (make-bytes (* 3 w)))
-         (for ([i (in-range w)])
-           (define a (bytes-ref row (+ 3 (* 4 i))))
-           (for ([k (in-range 3)])
-             (define v (bytes-ref row (+ k (* 4 i))))
-             (bytes-set! out (+ k (* 3 i))
-                         (if (= a 255)
-                             v
-                             (quotient (+ (* v a) (* (list-ref bg k) (- 255 a)) 127) 255)))))
+         (let loop ([i 0] [o 0])
+           (when (unsafe-fx< i stride)
+             (define a (unsafe-bytes-ref row (unsafe-fx+ i 3)))
+             (cond
+               [(unsafe-fx= a 255)
+                (unsafe-bytes-set! out o (unsafe-bytes-ref row i))
+                (unsafe-bytes-set! out (unsafe-fx+ o 1) (unsafe-bytes-ref row (unsafe-fx+ i 1)))
+                (unsafe-bytes-set! out (unsafe-fx+ o 2) (unsafe-bytes-ref row (unsafe-fx+ i 2)))]
+               [else
+                (define na (unsafe-fx- 255 a))
+                (define-syntax-rule (mix k bgk)
+                  (unsafe-bytes-set! out (unsafe-fx+ o k)
+                                     (unsafe-fxquotient
+                                      (unsafe-fx+ (unsafe-fx+ (unsafe-fx* (unsafe-bytes-ref row (unsafe-fx+ i k)) a)
+                                                              (unsafe-fx* bgk na))
+                                                  127)
+                                      255)))
+                (mix 0 bg-r)
+                (mix 1 bg-g)
+                (mix 2 bg-b)])
+             (loop (unsafe-fx+ i 4) (unsafe-fx+ o 3))))
          out])))
   (values (reader rows) w h b&w? alpha?))
 
