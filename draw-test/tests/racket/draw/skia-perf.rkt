@@ -94,6 +94,11 @@
          (lambda () (for ([i 5000]) (send dc draw-bitmap src (modulo i 700) (modulo (* 3 i) 500)))))
    (cons 'bitmap-400x300-500
          (lambda () (for ([i 500]) (send dc draw-bitmap big (modulo i 400) (modulo (* 3 i) 300)))))
+   (cons 'bitmap-composite-900x700-50 ; as racket/gui's skia platform composites a canvas
+         (lambda ()
+           (define-values (src dst) (composite-bitmaps))
+           (define d (send dst make-dc))
+           (for ([i 50]) (send d draw-bitmap src 0 0))))
    (cons 'bitmap-scaled-2000
          (lambda ()
            (send dc set-scale 1.7 1.7)
@@ -156,7 +161,84 @@
          (lambda ()
            ((lib 'plot/no-gui 'plot3d-bitmap)
             ((lib 'plot/no-gui 'surface3d) (lambda (x y) (* (sin x) (cos y))) -3 3 -3 3)
-            #:width 600 #:height 400)))))
+            #:width 600 #:height 400)))
+   ;; racket/gui (only when named; the platform is chosen as usual, e.g. PLT_GUI_BACKEND=skia
+   ;; and PLT_SKIA_HOST): a 900x700 frame with a canvas painting 1500 rectangles and 150
+   ;; texts (as guibench.rkt), or an editor. The CPU time includes rendering and presenting
+   ;; the window, whichever thread does it.
+   (cons 'gui-canvas-30
+         (lambda ()
+           (define c (gui-canvas))
+           (for ([i 30]) (send c refresh-now) ((lib 'racket/gui/base 'yield)))
+           (gui-settle)))
+   (cons 'gui-typing-600
+         (lambda ()
+           (define t (gui-editor #f))
+           (for ([i 600])
+             (send t insert (if (zero? (modulo i 60)) "\n" "x"))
+             (when (zero? (modulo i 20)) ((lib 'racket/gui/base 'yield))))
+           (gui-settle)))
+   (cons 'gui-scroll-40
+         (lambda ()
+           (define t (gui-editor #t))
+           (for ([i 20]) (send t move-position 'down #f 'page) ((lib 'racket/gui/base 'yield)))
+           (for ([i 20]) (send t move-position 'up #f 'page) ((lib 'racket/gui/base 'yield)))
+           (gui-settle)))))
+
+;; a canvas-like bitmap (alpha channel, opaque content) and a window-like one (no alpha)
+(define composite-bitmaps
+  (let ([bms #f])
+    (lambda ()
+      (unless bms
+        (define src (make-bitmap 900 700 #t))
+        (define d (send src make-dc))
+        (send d set-background "white")
+        (send d clear)
+        (for ([i 300])
+          (send d set-brush (make-object color% (modulo (* i 7) 255) 100 150) 'solid)
+          (send d draw-rectangle (modulo (* i 13) 800) (modulo (* i 29) 650) 60 40))
+        (set! bms (cons src (make-bitmap 900 700 #f))))
+      (values (car bms) (cdr bms)))))
+
+(define gui-frames (make-hash))
+(define (gui-frame kind make-content)
+  (hash-ref! gui-frames kind
+             (lambda ()
+               (define f (new (lib 'racket/gui/base 'frame%) [label "skia-perf"] [width 900] [height 700]))
+               (define content (make-content f))
+               (send f show #t)
+               (gui-settle)
+               content)))
+(define (gui-settle)
+  (define yield (lib 'racket/gui/base 'yield))
+  (yield)
+  (sleep 0.02)
+  (yield))
+(define (gui-canvas)
+  (gui-frame 'canvas
+             (lambda (f)
+               (new (lib 'racket/gui/base 'canvas%)
+                    [parent f]
+                    [paint-callback
+                     (lambda (c dc)
+                       (for ([i 1500])
+                         (send dc set-brush (make-object color% (modulo (* i 7) 255) 100 150) 'solid)
+                         (send dc draw-rectangle (modulo (* i 13) 500) (modulo (* i 29) 600) 30 20))
+                       (for ([i 150]) (send dc draw-text (format "line ~a" i) 10 (* i 4))))]))))
+(define (gui-editor long?)
+  (define t
+    (gui-frame (if long? 'long-editor 'editor)
+               (lambda (f)
+                 (define ec (new (lib 'racket/gui/base 'editor-canvas%) [parent f]))
+                 (define t (new (lib 'racket/gui/base 'text%)))
+                 (send ec set-editor t)
+                 (when long?
+                   (for ([i 400])
+                     (send t insert (format "(define (line-~a x) (+ x ~a)) ; some more text here\n" i (* i i))))
+                   (send t set-position 0))
+                 t)))
+  (unless long? (send t erase))
+  t)
 
 (define (run-one name)
   (define thunk (cdr (or (assq name workloads) (error 'skia-perf "unknown workload: ~a" name))))
@@ -267,6 +349,10 @@
      (if (< (current-inexact-milliseconds) end)
          (begin (run-one name) (loop (add1 n)))
          (printf "~a iterations\n" n)))])
+
+;; a shown frame would keep `racket` running
+(flush-output)
+(exit 0)
 
 (require (only-in racket/os getpid)
          (only-in racket/system system*)
