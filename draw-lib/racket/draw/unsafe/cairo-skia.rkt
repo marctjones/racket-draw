@@ -1122,7 +1122,10 @@
 (define (scaled-image-for* s D filter sampling aa?)
   (define x0 (m-x0 D))
   (define y0 (m-y0 D))
-  (define key (vector (m-xx D) (m-yy D) (fl- x0 (flfloor x0)) (fl- y0 (flfloor y0)) filter aa?))
+  ;; the sub-pixel phase, to 1/1024 pixel: positions computed by scaling often differ only
+  ;; by floating-point noise, and a shift of at most 1/2048 pixel is invisible
+  (define-syntax-rule (phase v) (fl/ (flround (fl* (fl- v (flfloor v)) 1024.0)) 1024.0))
+  (define key (vector (m-xx D) (m-yy D) (phase x0) (phase y0) filter aa?))
   (define st (or (surface-scaled-state s)
                  (let ([st (make-hash)])
                    (set-surface-scaled-state! s st)
