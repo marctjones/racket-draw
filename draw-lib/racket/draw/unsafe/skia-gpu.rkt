@@ -21,6 +21,7 @@
          make-gpu-bitmap
          gpu-bitmap?
          gpu-bitmap-sk-surface
+         call-with-gpu-bitmap-clip
          gpu-flush!
          gpu-context-abandoned?
          gpu-purge!
@@ -74,6 +75,14 @@
 
 (define (gpu-bitmap? v) (is-a? v gpu-bitmap%))
 (define (gpu-bitmap-sk-surface bm) (send bm get-sk-surface))
+
+;; Runs `thunk` with drawing into `bm` limited to the device-pixel rectangle l t r b
+;; (see call-with-gpu-clip in cairo-skia.rkt): for repainting part of a retained frame.
+(define (call-with-gpu-bitmap-clip bm l t r b thunk)
+  (define s (send bm get-cairo-surface))
+  (if s
+      (call-with-gpu-clip s l t r b thunk)
+      (thunk)))
 
 ;; Sends the GPU work recorded so far; with sync? waits until the GPU has finished it.
 (define (gpu-flush! context [sync? #f])

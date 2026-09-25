@@ -503,6 +503,34 @@
                                           px (* 4 (surface-width s))))])]
     [else (surface-image s copy?)]))
 
+;; Runs `thunk` with everything drawn to GPU surface `s` limited to the device rectangle
+;; l t r b (integers). An ordinary clip is not enough on the GPU: Ganesh drops a clip that
+;; contains a draw's bounds, and its anti-aliasing of some curved shapes (e.g. a rounded
+;; rectangle's corners) touches a pixel just outside those bounds. When part of a retained
+;; frame is repainted, such a pixel outside the repainted part would be painted again on
+;; every repaint. So the rectangle is installed as a clip Ganesh cannot prove redundant
+;; (it has a second, empty contour outside the surface), which it always applies; inside
+;; the rectangle, pixels are exactly as without it.
+(define (call-with-gpu-clip s l t r b thunk)
+  (define canvas (surface-canvas s))
+  (define old-base (surface-base-count s))
+  (sk_canvas_restore_to_count canvas old-base)
+  (sk_canvas_save canvas)
+  (define p (sk_path_new))
+  (sk_path_add_rect p (sk-rect l t r b) 0)
+  (sk_path_add_rect p (sk-rect -4.0 -4.0 -2.0 -2.0) 0)
+  (sk_canvas_clip_path_with_operation canvas p SK_CLIP_INTERSECT #f)
+  (sk_path_delete p)
+  (set-surface-base-count! s (sk_canvas_get_save_count canvas))
+  (set-surface-applied-clip! s '())
+  (dynamic-wind
+   void
+   thunk
+   (lambda ()
+     (sk_canvas_restore_to_count canvas old-base)
+     (set-surface-base-count! s old-base)
+     (set-surface-applied-clip! s '()))))
+
 ;; ------------------------------------------------------------------------
 ;; Patterns
 
@@ -2342,6 +2370,6 @@
 ;; GPU surfaces, for the platform (racket/gui's skia windows); see "skia-gpu.rkt"
 
 (module+ gpu
-  (provide make-gpu-surface gpu-surface? gpu-readback! readback-stats
+  (provide make-gpu-surface gpu-surface? gpu-readback! readback-stats call-with-gpu-clip
            surface-sk surface-width surface-height ->surface surface-release!
            gpu-touch!))
