@@ -186,16 +186,40 @@
          (and want-italic? (not has-italic?))
          (and (>= weight 600) (< has-weight 550))))
 
+;; Families the platform font manager does not have (it substitutes another family for any
+;; name, which is rejected here so that the alias lists apply). A miss is a property of the
+;; name, not of the style, so it is remembered: resolving the symbolic families walks the
+;; same alias lists again and again, and each fontconfig match costs ~0.5 ms on Linux.
+(define missing-families (make-hash))
 (define (lookup-system name weight style)
-  (define st (sk_fontstyle_new weight 5 (slant->sk style)))
-  (define tf (sk_fontmgr_match_family_style fontmgr name st))
-  (sk_fontstyle_delete st)
-  (and tf
-       (let ([actual (typeface-family-name tf)])
-         (if (or (string-ci=? actual name)
-                 (regexp-match? #rx"^[.]" name))
-             (make-tfrec tf actual weight style)
-             (begin (sk_typeface_unref tf) #f)))))
+  (define key (string-downcase name))
+  (and (not (hash-ref missing-families key #f))
+       (let ()
+         (define st (sk_fontstyle_new weight 5 (slant->sk style)))
+         (define tf (sk_fontmgr_match_family_style fontmgr name st))
+         (sk_fontstyle_delete st)
+         (cond
+           [(not tf) (hash-set! missing-families key #t) #f]
+           [else
+            (define actual (typeface-family-name tf))
+            (cond
+              [(or (string-ci=? actual name)
+                   (regexp-match? #rx"^[.]" name))
+               (make-tfrec tf actual weight style)]
+              [else
+               (sk_typeface_unref tf)
+               (hash-set! missing-families key #t)
+               #f])]))))
+
+;; On Unix, an unknown family is what fontconfig substitutes for it (as with Pango, so that
+;; fontconfig's aliases and defaults apply); elsewhere the alias lists below decide.
+(define (lookup-substitute name weight style)
+  (and (eq? (system-type) 'unix)
+       (let ()
+         (define st (sk_fontstyle_new weight 5 (slant->sk style)))
+         (define tf (sk_fontmgr_match_family_style fontmgr name st))
+         (sk_fontstyle_delete st)
+         (and tf (make-tfrec tf (typeface-family-name tf) weight style)))))
 
 (define (lookup-file name weight style)
   (define cands (hash-ref (get-file-families) (string-downcase name) '()))
@@ -219,6 +243,8 @@
 (define mono-list '("Menlo" "SF Mono" "Monaco" "Courier New" "Courier" "DejaVu Sans Mono"
                     "Liberation Mono" "Noto Sans Mono"))
 
+(define script-fallback (if (eq? (system-type) 'unix) sans-list serif-list))
+
 (define aliases
   (hash "sans" sans-list "sans-serif" sans-list "swiss" sans-list "helvetica" sans-list
         "arial" sans-list "tahoma" sans-list "system-ui" sans-list
@@ -226,11 +252,13 @@
         "serif" serif-list "roman" serif-list "times" serif-list "times new roman" serif-list
         "monospace" mono-list "mono" mono-list "modern" mono-list
         "courier" mono-list "courier new" mono-list
-        "apple chancery" (append '("Snell Roundhand" "Zapfino" "URW Chancery L" "Z003") serif-list)
-        "chancery" (append '("Apple Chancery" "Snell Roundhand" "URW Chancery L" "Z003") serif-list)
+        ;; a script face where there is one; otherwise, like fontconfig (Pango's default on
+        ;; Unix), the sans default, and elsewhere a serif
+        "apple chancery" (append '("Snell Roundhand" "Zapfino" "URW Chancery L" "Z003") script-fallback)
+        "chancery" (append '("Apple Chancery" "Snell Roundhand" "URW Chancery L" "Z003") script-fallback)
         "palatino linotype" (append '("Palatino" "URW Palladio L" "P052") serif-list)
         "symbol" (append '("Apple Symbols" "Standard Symbols PS" "DejaVu Sans") sans-list)
-        "decorative" sans-list "script" serif-list "default" sans-list))
+        "decorative" sans-list "script" script-fallback "default" sans-list))
 
 (define tf-cache (make-hash))
 
@@ -246,6 +274,7 @@
                     (for/or ([n (in-list names)])
                       (for/or ([a (in-list (hash-ref aliases (string-downcase n) '()))])
                         (lookup-name a weight style)))
+                    (for/or ([n (in-list names)]) (lookup-substitute n weight style))
                     (for/or ([a (in-list sans-list)]) (lookup-name a weight style))
                     (lookup-file "Inter" weight style)
                     (make-tfrec (let ([st (sk_fontstyle_new weight 5 (slant->sk style))])
@@ -314,6 +343,15 @@
     [(loaded-font? v) (loaded-font-pf v)]
     [(cpointer? v) (hash-ref font-registry (cast v _pointer _intptr) #f)]
     [else #f]))
+
+;; On Unix racket/draw's Pango (>= 1.44) places glyphs on whole device pixels
+;; (round_glyph_positions, on by default), and with hinted metrics (racket/draw's 'aligned
+;; hinting) cairo-ft rounds a font's ascent and descent up to whole device pixels.
+(define unix? (eq? (system-type) 'unix))
+(define (device-round-advance a scale)
+  (if unix? (/ (round (* a scale)) scale) a))
+(define (device-round-extent v scale hinted?)
+  (if (and unix? hinted?) (/ (ceiling (- (* v scale) 1e-9)) scale) v))
 
 (define (glyph-advances pf glyphs)
   ;; glyphs: list of uint16 glyph ids -> list of flonum advances
@@ -613,11 +651,12 @@
      (define pf (->pfont f))
      (define glyphs (for/list ([ch (in-string sample-string)])
                       (sk_typeface_unichar_to_glyph (tfrec-tf (pfont-rec pf)) (char->integer ch))))
-     (define w (for/sum ([a (in-list (glyph-advances pf glyphs))]) a))
+     (define xs (if (loaded-font? f) (loaded-font-x-scale f) 1.0))
      (define ys (if (loaded-font? f) (loaded-font-y-scale f) 1.0))
+     (define w (for/sum ([a (in-list (glyph-advances pf glyphs))]) (device-round-advance a xs)))
      (metrics (make-handle 'PangoFontMetrics)
-              (inexact->exact (round (/ (* PANGO_SCALE (pfont-ascent pf)) ys)))
-              (inexact->exact (round (/ (* PANGO_SCALE (pfont-descent pf)) ys)))
+              (inexact->exact (round (/ (* PANGO_SCALE (device-round-extent (pfont-ascent pf) ys (pfont-hinted? pf))) ys)))
+              (inexact->exact (round (/ (* PANGO_SCALE (device-round-extent (pfont-descent pf) ys (pfont-hinted? pf))) ys)))
               (inexact->exact (round (/ (* PANGO_SCALE w (if (loaded-font? f) (loaded-font-x-scale f) 1.0))
                                         (string-length sample-string))))))))
 (provide pango_font_metrics_unref pango_font_get_metrics)
@@ -758,6 +797,8 @@
                      (loop fs gs j (cons (list f (reverse cur) i j) acc))))])))
         (define keep '())
         (define (keep! v) (set! keep (cons v keep)) v)
+        (define ctx-xs (let ([m (context-matrix c)]) (if m (matrix-x-scale m) 1.0)))
+        (define ctx-ys (let ([m (context-matrix c)]) (if m (matrix-y-scale m) 1.0)))
         (define runs
           (for/list ([grp (in-list groups)])
             (define f (car grp))
@@ -770,7 +811,7 @@
                                     [(positive? (bitwise-and g PANGO_GLYPH_UNKNOWN_FLAG)) 0]
                                     [else g])))
             (define advs (for/list ([g (in-list gl)] [a (in-list (glyph-advances f real-glyphs))])
-                           (if (= g PANGO_GLYPH_EMPTY) 0.0 a)))
+                           (if (= g PANGO_GLYPH_EMPTY) 0.0 (device-round-advance a ctx-xs))))
             (define n (length gl))
             ;; C memory
             (define infos (keep! (malloc (max 1 (* n (ctype-sizeof _PangoGlyphInfo))) 'atomic-interior)))
@@ -803,8 +844,10 @@
         (define width (for*/sum ([r (in-list runs)] [a (in-vector (run-advances r))])
                         (/ (round (* PANGO_SCALE a)) (exact->inexact PANGO_SCALE))))
         (define fonts-used (if (null? runs) (list base) (map run-font runs)))
-        (define asc (for/fold ([m 0.0]) ([f (in-list fonts-used)]) (max m (pfont-ascent f))))
-        (define dsc (for/fold ([m 0.0]) ([f (in-list fonts-used)]) (max m (pfont-descent f))))
+        (define asc (for/fold ([m 0.0]) ([f (in-list fonts-used)])
+                      (max m (device-round-extent (pfont-ascent f) ctx-ys (pfont-hinted? f)))))
+        (define dsc (for/fold ([m 0.0]) ([f (in-list fonts-used)])
+                      (max m (device-round-extent (pfont-descent f) ctx-ys (pfont-hinted? f)))))
         (define r (computed runs width asc dsc unknown keep))
         (set-layout-computed! l r)
         r)))

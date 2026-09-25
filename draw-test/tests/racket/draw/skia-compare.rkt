@@ -270,7 +270,12 @@
     (environment-variables-set! env #"SKIA_COMPARE_KEEP" (string->bytes/utf-8 (path->string keep-dir))))
   (define ok?
     (parameterize ([current-environment-variables env])
-      (system* (find-system-path 'exec-file) (path->string (this-file)))))
+      ;; a bare `racket` (found through PATH) is a relative exec-file that system* does not search
+      (system* (let ([exe (find-system-path 'exec-file)])
+                 (if (relative-path? exe)
+                     (or (find-executable-path exe) exe)
+                     exe))
+               (path->string (this-file)))))
   (unless ok? (error 'skia-compare "~a renderer failed" backend))
   (call-with-input-file out read))
 
