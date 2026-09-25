@@ -1,0 +1,259 @@
+# racket/draw on Skia
+
+This branch (`skia`) adds a second backend to racket/draw: the Cairo and Pango calls that
+draw-lib makes are served by Skia (libSkiaSharp 3.119.4's C API) instead of libcairo and
+libpango. The drawing classes (`dc<%>`, `bitmap%`, `region%`, `dc-path%`, `record-dc%`,
+gradients, fonts, ...) are **unchanged**; only the modules that bind the C libraries are
+replaced. The goal is a racket/draw that runs where Cairo and Pango do not exist (iOS), with
+the same results as the native backend elsewhere.
+
+## Choosing the backend
+
+The choice is made once per process, when racket/draw is first instantiated
+(`draw-lib/racket/draw/unsafe/skia-config.rkt`):
+
+* Skia when `(system-type 'os*)` is `'ios`, or when the environment variable
+  `PLT_DRAW_BACKEND=skia` is set;
+* the native Cairo/Pango backend otherwise (for now).
+
+Compiled code does not depend on the choice: switching backends needs no recompilation.
+
+Skia library lookup (`unsafe/skia.rkt`): `SKIA_LIB`; the `skia-lib-path` parameter of
+`racket/draw/unsafe/skia-config` (set it before racket/draw is instantiated); next to the
+executable, in an app bundle's `Frameworks` (`libSkiaSharp.framework/libSkiaSharp` on iOS,
+`Contents/Frameworks` on macOS); the development tree `../skia-natipkgs/<os>-<arch>/`; finally
+the system search path. `skia-font-directories` (same module) adds directories of .ttf/.otf
+files as font families.
+
+With the Skia backend, libcairo, libpango, glib, fontconfig, libpng and libjpeg are never
+loaded (checked with `DYLD_PRINT_LIBRARIES=1 ... 2>&1 | grep -ci cairo` → 0, also for pict,
+2htdp/image and plot programs).
+
+## Design
+
+`unsafe/cairo.rkt`, `pango.rkt`, `png.rkt` and `jpeg.rkt` keep their names and exports but
+are now tiny selector modules. The original bodies moved, unmodified, to `*-native.rkt`
+(`git mv`, so `git log --follow` works). The Skia implementations are `*-skia.rkt`.
+
+* `unsafe/select.rkt` — `define-backend-selector`: at compile time it reads the native
+  module's exports, **checks that the Skia module exports exactly the same names** (a compile
+  error lists any difference), and defines each export from a `dynamic-require` of the chosen
+  implementation (via `define-runtime-module-path-index`). Struct names used with
+  `struct-out` (`cairo_matrix_t`, `PangoItem`, ...) get struct-info over the selected
+  constructors and accessors. The unselected implementation is never instantiated.
+* `unsafe/skia.rkt` — the FFI subset of the SkiaSharp C API that the shim needs.
+* `unsafe/cairo-skia.rkt` — the Cairo API over Skia:
+  * `cairo_t`, surfaces, patterns and font options are Racket structs that are also
+    cpointers (`prop:cpointer` to a small block tagged `cairo_t`, `cairo_surface_t`, ...), so
+    `cpointer?`, `ptr-equal?` and `_cairo_t`-typed FFI arguments keep working. A cpointer to
+    a surface (e.g. from `cast`, as in `make-handle-brush`) is mapped back through a registry.
+  * Reference counting and the `allocator`/`deallocator`/`retainer` wrappers mirror
+    Cairo's (e.g. `(cairo_surface_destroy s)` right after `(cairo_create s)` is fine).
+  * The current path is kept in device space (points are transformed by the CTM when they are
+    appended, as in Cairo); `cairo_copy_path` returns a real `cairo_path_t` in malloc'd memory
+    in Cairo's layout (so `cairo-path->list` is shared code), mapped back to user space.
+    Consecutive `move_to`s replace each other and `close_path` leaves an explicit `move_to`,
+    as in Cairo. Arcs are split into Béziers with Cairo's segment-count rule.
+  * The gstate (CTM, source and the CTM at `cairo_set_source`, line width/cap/join/miter,
+    dash, fill rule, operator, antialias, clip, font options) is saved and restored by
+    `cairo_save`/`cairo_restore`. Sources are locked to the user space in effect at
+    `cairo_set_source`, as in Cairo.
+  * The clip is a list of device-space paths; it is installed lazily on the target's Skia
+    canvas right before drawing (so several `cairo_t`s can share a surface, and
+    `cairo_reset_clip` is just an empty list: the canvas is restored to its base save count).
+  * Fills draw the device path with an identity canvas matrix; strokes and text draw in user
+    space with the canvas matrix set to the CTM, so pens transform as in Cairo.
+  * Image surfaces are raster Skia surfaces over malloc'd **premultiplied BGRA** memory, which
+    is Cairo's native-endian ARGB32 on little-endian machines; `cairo_image_surface_get_data`,
+    `_stride`, `_width`, `_height`, `_format`, `flush` and `mark_dirty` behave as bitmap.rkt
+    expects (it reads and writes the pixels directly). A8 and RGB24 are supported; sources are
+    wrapped as `sk_image`s that share the pixels (copied when drawing a surface onto itself or
+    into a recording). Sizes over Cairo's 32767 limit give an error status.
+  * Patterns (solid, surface with matrix/extend/filter, linear, radial with color stops)
+    become `sk_shader`s. `cairo_mask` treats the mask as coverage like Cairo (SOURCE and CLEAR
+    lerp with the destination). Paints of a surface source are limited to the source's extent
+    for operators where that is equivalent (as Cairo does); axis-aligned image sources use
+    `drawImageRect`.
+  * Recording surfaces use `sk_picture_recorder`, with ink extents tracked per operation;
+    groups (`push_group`/`pop_group`) use offscreen surfaces of the target's kind.
+  * PDF surfaces use `sk_document_create_pdf_from_stream` (text stays text; pages begin
+    lazily). PS and SVG surfaces, and Win32/Xlib surfaces, raise `exn:fail:unsupported`.
+  * "Quartz" surfaces (`cairo_quartz_surface_create`, used by `make-platform-bitmap` on
+    Mac OS/iOS) are image surfaces that can also hand out a CoreGraphics bitmap context over
+    their pixels, so racket/draw's CoreText emoji rendering works unchanged.
+  * PNG streams (`cairo_image_surface_create_from_png_stream`,
+    `cairo_surface_write_to_png_stream`) use Skia's codecs.
+* `unsafe/pango-skia.rkt` — the Pango API: font maps, families and faces (the platform font
+  manager plus bundled fonts), font descriptions (`from_string`/`to_string` in Pango's
+  syntax), contexts, attributes, single-line layouts, iterators and runs, metrics, coverage,
+  and the `pango_cairo_*` drawing functions, which draw through the shim's `cairo_t` with its
+  CTM and source. Runs carry real `PangoGlyphItem`/`PangoItem`/`PangoGlyphString` memory, so
+  dc.rkt's per-character layout cache, its glyph-string fast path
+  (`pango_cairo_show_glyph_string`) and `pango_layout_get_unknown_glyphs_count` work as
+  written. Glyphs are placed like Cairo's image backend (whole device pixels under
+  axis-aligned transformations).
+* `unsafe/png-skia.rkt`, `unsafe/jpeg-skia.rkt` — the reader/writer interfaces that bitmap.rkt
+  uses, over Skia codecs (libpng/libjpeg are not available on iOS). 1-bit grayscale PNGs are
+  read as black-and-white bitmaps and written by a small PNG writer (Skia cannot write 1-bit).
+* `fonts/` — Inter (Regular, Medium, SemiBold, Bold; SIL OFL 1.1, see `fonts/OFL.txt`), the
+  last-resort face when no requested or alias family exists.
+
+### Fonts and families
+
+racket/draw's font-name directory is unchanged, so the symbolic families resolve to the same
+names as with Pango (`'default` → "Lucida Grande" on Mac OS, `'modern` → "Courier New",
+`'roman` → "Serif", `'swiss`/`'decorative` → "Helvetica", `'script` → "Apple Chancery,
+Italic", `'symbol` → "Symbol"). A family list is resolved by exact name through the platform
+font manager, then through aliases: "Serif" → Times, Times New Roman, DejaVu Serif, ...;
+"Sans" → Helvetica, Arial, DejaVu Sans, ..., Inter; "Monospace" (and "Courier New"/"Courier"
+when missing) → **Menlo**, SF Mono, Monaco, Courier New, Courier, DejaVu Sans Mono, ...;
+"Lucida Grande" (absent on iOS) → Helvetica Neue, Helvetica, ...; "Apple Chancery" → Snell
+Roundhand, Zapfino, ...; then Helvetica/Arial/..., then the bundled Inter. So `'modern` is
+always monospace: Courier New where it exists (Mac OS and iOS ship it, matching the native
+backend's metrics), otherwise Menlo or another system monospace. No monospace font is bundled.
+Missing italics are synthesized by skewing (as Pango's CoreText backend does); missing bold is
+synthesized only for bundled fonts. Characters missing from the font use the platform's
+per-character fallback (`sk_fontmgr_match_family_style_character`), so CJK, Greek, symbols
+and emoji render; only characters no font covers count as unknown glyphs.
+
+Metrics follow Pango 1.42's CoreText backend (the Pango in Racket 9.3's Mac build): advances,
+ascent and descent are not rounded (racket/draw rounds widths itself for `'aligned` hinting),
+and the ascent/descent of `pango_font_get_metrics` are divided by the context's vertical
+scale, which racket/draw compensates for.
+
+## Limits
+
+* **No shaping**: libSkiaSharp has no HarfBuzz, so each code point maps to one glyph. No
+  kerning, ligatures, complex-script shaping (Arabic, Indic, ...) or bidi reordering, even in
+  `draw-text`'s combine mode. (The native backend's default per-character mode does not
+  shape either.) Font feature settings are accepted and ignored.
+* Layouts are single lines (racket/draw never asks for more).
+* `get-face-list` lists the platform font manager's families; the `#:all-variants?` names
+  come from the font manager's style names and differ in detail from Pango's.
+* `get-char-width` is the average advance of Pango's sample sentence at the font's size.
+  (The native Pango 1.42 build returns the same value for all sizes of a family — a caching
+  quirk that is not replicated.)
+* PostScript and SVG output (`post-script-dc%`, `svg-dc%`) are not available; PDF output is.
+* `cairo_copy_clip_rectangle_list` reports "not representable" (status -1), like the
+  binding's fallback for old Cairos; `cairo_show_glyphs` (Cairo's toy text API, unused by
+  racket/draw) draws nothing.
+* Unbounded Cairo operators (IN, OUT, DEST_IN, DEST_ATOP) are applied with Skia's bounded
+  semantics except for masks with SOURCE/CLEAR; SATURATE is approximated by ADD.
+* Recording-surface ink extents use path/stroke bounds and, for text, advance boxes.
+* PNG gamma chunks are ignored; 16-bit PNGs are reduced to 8 bits.
+* Surfaces created by libcairo (foreign `cairo_surface_t` pointers) are rejected with a clear
+  error.
+* Emoji use CoreText and so render only on Mac OS and iOS (as with the native backend).
+* Scaled, filtered bitmap drawing is slower than Cairo's (Skia's software bilinear pipeline).
+
+## Upstream files touched
+
+Only these existing upstream files differ from upstream (`efefd7c`):
+
+| file | change |
+| --- | --- |
+| `draw-lib/racket/draw/unsafe/cairo.rkt` | body moved to `cairo-native.rkt` (unchanged); now a 25-line selector |
+| `draw-lib/racket/draw/unsafe/pango.rkt` | body moved to `pango-native.rkt` (unchanged); now a selector |
+| `draw-lib/racket/draw/unsafe/png.rkt` | body moved to `png-native.rkt` (unchanged); now a selector |
+| `draw-lib/racket/draw/unsafe/jpeg.rkt` | body moved to `jpeg-native.rkt` (unchanged); now a selector |
+
+`dc.rkt`, `bitmap.rkt`, `bitmap-dc.rkt`, `region.rkt`, `record-dc.rkt`, `dc-path.rkt`,
+`gradient.rkt`, `font.rkt`, `font-dir.rkt`, `emoji.rkt`, `brush.rkt`, `cairo-lib.rkt`,
+`glib.rkt`, `libs.rkt` and all other upstream files are unchanged. New files:
+`unsafe/{select,skia-config,skia,cairo-skia,pango-skia,png-skia,jpeg-skia}.rkt`, `fonts/*`,
+`draw-test/tests/racket/draw/skia-compare.rkt`, and this file.
+
+## Tests
+
+Development Racket: `skiaracket/racket-dev` (Racket 9.3 with draw-lib linked to this repo).
+After editing, `racket-dev/bin/raco setup -D -l racket/draw`.
+
+```sh
+cd racket-draw
+../racket-dev/bin/raco test draw-test/tests/racket/draw                       # native
+PLT_DRAW_BACKEND=skia ../racket-dev/bin/raco test draw-test/tests/racket/draw # Skia
+../racket-dev/bin/racket draw-test/tests/racket/draw/skia-compare.rkt         # both, compared
+SKIA_COMPARE_KEEP=/tmp/cmp ../racket-dev/bin/racket draw-test/tests/racket/draw/skia-compare.rkt  # keep PNGs
+```
+
+Results on macOS 15, Apple silicon (2026-09-25):
+
+* native: all 17 files pass (dc.rkt: 1386/1386; 44 rackunit checks in the others).
+* Skia: 15 of 17 files pass (dc.rkt: 1386/1386, including bitmaps, regions, clipping,
+  text extents, record-dc and ink extents, PNG/JPEG/BMP/GIF round trips, the font-maps test
+  that measures in a place). The two failures are **inherently Cairo-specific**:
+  * `unsafe-draw.rkt` creates a surface with libcairo directly (`cairo-lib`) and passes the raw
+    pointer to `make-handle-brush`; a Skia racket/draw cannot use a libcairo surface.
+  * `draw.rkt` is the interactive GUI test and requires `unsafe-draw.rkt` (and, as a GUI
+    test, also needs the Skia racket/gui platform).
+* `skia-compare.rkt` renders 13 scenes (shapes, smoothed shapes, pens/caps/joins/dashes,
+  hatched and alpha brushes, linear/radial gradients, region clipping, transformations, text at
+  several sizes, text styles/families/underline, rotated/solid-background/scaled text, bitmaps
+  with alpha/masks/`draw-bitmap-section` with scaling, `dc-path` with arcs and rounded
+  rectangles, text outlines) with both backends. Mean absolute difference per channel
+  (0–255) and share of pixels differing by more than 64 in some channel:
+
+  | scene | mean | pixels > 64 |
+  | --- | --- | --- |
+  | shapes | 0.135 | 0.11% |
+  | shapes-smoothed | 0.265 | 0.01% |
+  | pens | 0.595 | 0.34% |
+  | brushes | 0.185 | 0.11% |
+  | gradients | 0.191 | 0.08% |
+  | clipping | 0.098 | 0.00% |
+  | transforms | 0.096 | 0.07% |
+  | text | 0.581 | 0.02% |
+  | text-styles | 3.815 | 2.71% |
+  | text-transformed | 0.880 | 0.80% |
+  | bitmaps | 0.271 | 0.25% |
+  | paths-arcs | 0.525 | 0.02% |
+  | text-path | 0.466 | 0.30% |
+
+  Text extents (9 fonts × 6 strings × per-character/combined = 108 measurements): worst
+  width difference 1.52%, heights identical. `get-char-height` identical; `get-char-width`
+  identical at 12pt (see Limits for other sizes).
+* Real programs rendered headless with `PLT_DRAW_BACKEND=skia` and compared by eye with the
+  native output: picts (`standard-fish`, `jack-o-lantern`, `face`, `cloud`, `filled-flash`,
+  text picts in several families, rotated text), a 2htdp/image scene, `plot/no-gui` 2D (lines,
+  dashed lines, points, legend) and 3D surface plots, emoji and CJK text, and a two-page PDF.
+  All match the native rendering closely; Cairo is not loaded.
+
+Performance (same machine; ms, lower is better):
+
+| workload | native | Skia |
+| --- | --- | --- |
+| all 13 compare scenes, one pass | 8.1 | 7.3 |
+| 2000 `draw-text` (per character) | 36 | 13 |
+| 2000 `draw-text` (combined) | 30 | 23 |
+| 20000 `get-text-extent` | 10 | 10 |
+| 5000 smoothed ellipses | 277 | 46 |
+| 5000 dashed lines (width 3) | 799 | 241 |
+| 5000 `draw-bitmap` 64×64 | 23 | 27 |
+| 2000 scaled (1.7×) `draw-bitmap` 64×64 | 31 | 149 |
+| 20 `save-file` PNG 800×600 | 315 | 296 |
+| pict + 2htdp/image + plot 2D/3D script | 136 | 79 |
+
+## Rebasing on upstream
+
+```sh
+git fetch upstream            # push to upstream is disabled; never push there
+git rebase upstream/master    # or the tag of the Racket release being tracked
+```
+
+* Changes upstream makes to `unsafe/cairo.rkt`, `pango.rkt`, `png.rkt` or `jpeg.rkt` must land
+  in the corresponding `*-native.rkt` (git's rename detection usually does this; otherwise apply
+  the hunk there by hand) and the selector files stay as they are.
+* Then `raco setup -D -l racket/draw`: if upstream added or removed a binding, compiling the
+  selector fails with the list of names that differ between `*-native.rkt` and `*-skia.rkt`;
+  implement (or stub) them in the Skia module. New `struct-out` structs must also be declared
+  in the selector's `define-backend-selector` form.
+* Run both test configurations and `skia-compare.rkt`.
+
+## Notes for hosts (racket/gui's Skia platform, iOS)
+
+* A `bitmap%`'s pixels are the surface's memory: `(send bm get-handle)` is the surface,
+  `cairo_image_surface_get_data*`/`_stride` give premultiplied BGRA for presenting it.
+* The implementation modules are reached by `dynamic-require` through runtime module paths.
+  An iOS build that flattens or prunes modules must keep `unsafe/{cairo,pango,png,jpeg}-skia.rkt`
+  (and `skia.rkt`, `skia-config.rkt`, `fonts/`); the `*-native.rkt` modules are never
+  instantiated there and can be dropped.
