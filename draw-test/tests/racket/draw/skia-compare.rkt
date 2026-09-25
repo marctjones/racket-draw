@@ -191,7 +191,11 @@
              (row (+ y0 13))
              (send cdc set-brush "green" 'solid)
              (send cdc draw-ellipse 8 0 8 8)
-             (row (+ y0 26)))))
+             (row (+ y0 26)))
+           ;; many sub-pixel phases of one bitmap (more than are remembered per bitmap)
+           (send dc set-scale 1 1)
+           (for* ([k 2] [i 70])
+             (send dc draw-bitmap cb (+ 100 (* i 0.0137)) (+ 100 (* i 0.0071))))))
    (cons 'paths-arcs
          (lambda (dc)
            (send dc set-smoothing 'smoothed)

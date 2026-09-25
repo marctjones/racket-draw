@@ -1143,8 +1143,11 @@
     [(eq? v 'volatile) #f]
     [else
      (when ((hash-count st) . >= . SCALED-MAX-KEYS-PER-SOURCE)
-       (scaled-forget-surface!* s))
-     (hash-set! (surface-scaled-state s) key 'once)
+       ;; drawn at many scales or phases: start over
+       (for ([v (in-list (hash-values st))])
+         (when (scaled? v) (scaled-drop! v)))
+       (hash-clear! st))
+     (hash-set! st key 'once)
      #f]))
 
 (define (make-scaled! st key s D sampling aa?)
