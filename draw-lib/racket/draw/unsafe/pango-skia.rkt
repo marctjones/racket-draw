@@ -307,6 +307,7 @@
 (define (->pfont v)
   (cond
     [(pfont? v) v]
+    [(loaded-font? v) (loaded-font-pf v)]
     [(cpointer? v) (hash-ref font-registry (cast v _pointer _intptr) #f)]
     [else #f]))
 
@@ -577,7 +578,14 @@
 
 (define/p (pango_language_get_default) #f)
 
-(define/p (pango_font_map_load_font fm c d) (desc->pfont c d))
+;; A font as returned by pango_font_map_load_font remembers the context's vertical scale:
+;; like Pango (1.42 on Mac OS, >= 1.50.3 elsewhere) its metrics' ascent and descent are
+;; divided by that scale, which racket/draw's `get-font-metric` compensates for.
+(struct loaded-font (ptr pf y-scale) #:property prop:cpointer 0)
+
+(define/p (pango_font_map_load_font fm c d)
+  (loaded-font (make-handle 'PangoFont) (desc->pfont c d)
+               (if (eq? (system-type) 'windows) 1.0 (matrix-y-scale (context-matrix c)))))
 
 ;; ------------------------------------------------------------------------
 ;; Metrics and coverage
@@ -594,9 +602,10 @@
      (define glyphs (for/list ([ch (in-string sample-string)])
                       (sk_typeface_unichar_to_glyph (tfrec-tf (pfont-rec pf)) (char->integer ch))))
      (define w (for/sum ([a (in-list (glyph-advances pf glyphs))]) a))
+     (define ys (if (loaded-font? f) (loaded-font-y-scale f) 1.0))
      (metrics (make-handle 'PangoFontMetrics)
-              (inexact->exact (round (* PANGO_SCALE (pfont-ascent pf))))
-              (inexact->exact (round (* PANGO_SCALE (pfont-descent pf))))
+              (inexact->exact (round (/ (* PANGO_SCALE (pfont-ascent pf)) ys)))
+              (inexact->exact (round (/ (* PANGO_SCALE (pfont-descent pf)) ys)))
               (inexact->exact (round (/ (* PANGO_SCALE w) (string-length sample-string))))))))
 (provide pango_font_metrics_unref pango_font_get_metrics)
 (define/p (pango_font_metrics_get_approximate_char_width m) (metrics-width m))

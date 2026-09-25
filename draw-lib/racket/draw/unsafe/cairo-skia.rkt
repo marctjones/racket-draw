@@ -302,24 +302,38 @@
     [else
      (make-sk_imageinfo #f w h SK_COLORTYPE_BGRA8888 SK_ALPHATYPE_PREMUL)]))
 
+(define CAIRO_STATUS_NO_MEMORY 1)
+(define CAIRO_STATUS_INVALID_SIZE 32)
+(define MAX-IMAGE-SIZE 32767) ; as in Cairo
+
 (define (make-image-surface format w h #:quartz? [quartz? #f])
   (let* ([format (if (= format CAIRO_FORMAT_A1) CAIRO_FORMAT_A8 format)]
          [w (max 0 w)]
          [h (max 0 h)]
          [stride (format-stride format w)]
          [size (max 4 (* stride h))]
-         [pixels (malloc size 'raw)])
-    (memset pixels 0 size)
-    (when (= format CAIRO_FORMAT_RGB24)
-      ;; opaque black, like Cairo's RGB24 with an 0xFF "unused" byte
-      (for ([i (in-range 3 size 4)]) (ptr-set! pixels _uint8 i 255)))
-    (define sk (and (positive? w) (positive? h)
+         [pixels (and (<= w MAX-IMAGE-SIZE) (<= h MAX-IMAGE-SIZE)
+                      (with-handlers ([exn:fail? (lambda (e) #f)])
+                        (malloc size 'raw)))])
+    (define sk (and pixels (positive? w) (positive? h)
                     (sk_surface_new_raster_direct (format->imageinfo format w h) pixels stride #f #f #f)))
     (define canvas (and sk (sk_surface_get_canvas sk)))
-    (register-surface!
-     (surface (make-handle 'cairo_surface_t) 'image format w h stride pixels sk canvas
-              (if canvas (sk_canvas_get_save_count canvas) 0)
-              '() 1 #f #f #f quartz? #f #f))))
+    (cond
+      [canvas
+       ;; Cairo starts transparent (RGB24: opaque black)
+       (sk_canvas_clear canvas (if (= format CAIRO_FORMAT_RGB24) #xFF000000 0))]
+      [pixels (memset pixels 0 size)])
+    (define s
+      (register-surface!
+       (surface (make-handle 'cairo_surface_t) 'image format
+                (if pixels w 0) (if pixels h 0) (if pixels stride 0) pixels sk canvas
+                (if canvas (sk_canvas_get_save_count canvas) 0)
+                '() 1 #f #f #f quartz? #f #f)))
+    (unless pixels
+      (surface-prop-set! s 'status (if (or (> w MAX-IMAGE-SIZE) (> h MAX-IMAGE-SIZE))
+                                       CAIRO_STATUS_INVALID_SIZE
+                                       CAIRO_STATUS_NO_MEMORY)))
+    s))
 
 (define (make-recording-surface extents)
   (define rec (sk_picture_recorder_new))
@@ -884,10 +898,37 @@
           (define-values (l t rt b) (m-bbox ctm (sk_rect-left r) (sk_rect-top r) (sk_rect-right r) (sk_rect-bottom r)))
           (note-ink! c l t rt b))))))
 
+;; Cairo uses a mask as coverage: dst' = (src op dst) * m + dst * (1 - m). For OVER and
+;; the other operators where that equals compositing src*m, one pass with the product
+;; shader is right; SOURCE and CLEAR need the explicit lerp.
+(define (draw-masked-special! c canvas alpha mask mask-ctm)
+  (define g (cr-gs c))
+  (define op (gstate-op g))
+  (define paint (cr-paint c))
+  ;; pass 1: dst *= (1 - m)
+  (define msh (pattern->shader c mask mask-ctm identity-m))
+  (when msh
+    (sk_paint_reset paint)
+    (sk_paint_set_antialias paint #t)
+    (sk_paint_set_blendmode paint SK_BLEND_DSTOUT)
+    (sk_paint_set_shader paint msh)
+    (sk_shader_unref msh)
+    (sk_canvas_draw_paint canvas paint)
+    ;; pass 2 (SOURCE): dst += src * m
+    (when (= op CAIRO_OPERATOR_SOURCE)
+      (define p2 (setup-paint! c identity-m alpha #:mask mask #:mask-ctm mask-ctm))
+      (when p2
+        (sk_paint_set_blendmode p2 SK_BLEND_PLUS)
+        (sk_canvas_draw_paint canvas p2)))))
+
 (define (do-paint c alpha #:mask [mask #f] #:mask-ctm [mask-ctm #f])
   (define canvas (sync-canvas! c))
   (when canvas
-    (define paint (setup-paint! c identity-m alpha #:mask mask #:mask-ctm mask-ctm))
+    (define special? (and mask (memv (gstate-op (cr-gs c)) (list CAIRO_OPERATOR_SOURCE CAIRO_OPERATOR_CLEAR))))
+    (define paint (if special?
+                      (begin (draw-masked-special! c canvas alpha mask mask-ctm) #f)
+                      (setup-paint! c identity-m alpha #:mask mask #:mask-ctm mask-ctm)))
+    (when special? (note-ink! c (- UNBOUNDED) (- UNBOUNDED) UNBOUNDED UNBOUNDED))
     (when paint
       (sk_canvas_draw_paint canvas paint)
       (when (recording-target? c)
@@ -1408,7 +1449,9 @@
                         [else CAIRO_FORMAT_ARGB32])
                       w h))
 
-(define/pp (cairo_surface_status s) CAIRO_STATUS_SUCCESS)
+(define/pp (cairo_surface_status s-in)
+  (define s (->surface s-in))
+  (if s (surface-prop s 'status CAIRO_STATUS_SUCCESS) CAIRO_STATUS_SUCCESS))
 (define/pp (cairo_surface_get_type s-in)
   (define s (->surface s-in))
   (case (surface-kind s)
