@@ -128,6 +128,30 @@ platform and on `pango_version`: the shim reports 1.42 on Mac OS and iOS (verifi
 `approximate_char_width` by the context's horizontal scale as newer Pango does (not verified
 on Linux yet).
 
+## Linux (Unix) specifics
+
+Verified in the `racket-skia-bench` image (Debian bookworm, arm64, Cairo 1.16 +
+Pango 1.50 + FreeType, fonts-dejavu; `racket-skia/bench-linux`), 2026-09-25:
+
+* Glyph advances are rounded to whole device pixels, as Pango >= 1.44 does
+  (`round_glyph_positions`), in layouts and in the approximate char width; with
+  hinted metrics (racket/draw's `'aligned` hinting) ascent and descent are
+  rounded up to whole device pixels, as cairo-ft does. `get-char-height` at
+  12/9/24 pt is now 19/15/38 like the native backend (was 18.625/13.969/37.25).
+* `'script` ("Chancery") falls back to the sans list, which is what fontconfig
+  gives Pango; an unknown family takes fontconfig's substitute before the
+  built-in last resort.
+* skia-compare on Linux, native vs Skia, mean |diff| and pixels > 64: text
+  14.43/10.36% -> 3.60/0.00%, text-styles 22.08/16.76% -> 4.57/0.00%,
+  text-transformed 5.18/5.08% -> 2.43/2.02%, text-path 3.09/3.30% -> 1.60/1.64%;
+  text extents: worst width 12.5% -> 1.32%, worst height 6.9% -> 0%. What
+  remains is rasterization (FreeType with fontconfig's `hintslight` vs Skia), so
+  the text scenes have wider tolerances on Unix. macOS results are unchanged.
+* Resolving the symbolic families: missing families are remembered (fontconfig
+  matches cost ~0.5 ms each): 6 families after the first 16 -> 12 ms (Pango: 2 ms).
+* Not done: glyph hinting follows fontconfig's `hintstyle` (the shim uses
+  Skia's slight hinting everywhere).
+
 ## Limits
 
 * **No shaping**: libSkiaSharp has no HarfBuzz, so each code point maps to one glyph. No

@@ -297,9 +297,16 @@
 
 ;; per scene: max mean difference and max fraction of strongly differing pixels
 ;; (measured on macOS 15 / Apple silicon: text-styles ~3.8 / 2.7%, everything else < 1 / 0.4%)
+;; Text is rasterized by CoreText on Mac OS in both backends; on Unix the native side is
+;; FreeType with fontconfig's hinting (Debian: hintslight), which Skia's rasterizer does not
+;; reproduce exactly, so text scenes get wider tolerances there (metrics and placement still
+;; match: see the extents check).
 (define tolerances
-  (hash 'text '(1.5 0.005) 'text-styles '(5.0 0.04) 'text-transformed '(2.0 0.015)
-        'text-path '(1.5 0.01)))
+  (if (eq? (system-type) 'unix)
+      (hash 'text '(4.5 0.005) 'text-styles '(6.0 0.04) 'text-transformed '(3.0 0.025)
+            'text-path '(2.0 0.02))
+      (hash 'text '(1.5 0.005) 'text-styles '(5.0 0.04) 'text-transformed '(2.0 0.015)
+            'text-path '(1.5 0.01))))
 (define default-tolerance '(1.5 0.01))
 
 (define (parent)
