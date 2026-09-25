@@ -434,7 +434,7 @@
 (struct pattern (ptr
                  kind            ; 'solid 'surface 'linear 'radial
                  [refcount #:mutable]
-                 color           ; solid: (vector r g b a)
+                 [color #:mutable] ; solid: (vector r g b a)
                  surface         ; surface pattern
                  geometry        ; linear: (vector x0 y0 x1 y1); radial: (vector cx0 cy0 r0 cx1 cy1 r1)
                  [stops #:mutable]  ; reversed list of (vector offset r g b a)
@@ -509,7 +509,9 @@
             ;; is used by one thread at a time), so that drawing allocates less
             scratch-rect             ; sk_rect
             scratch-flag             ; 1 byte (a C bool)
-            scratch-m44)             ; sk_matrix44, affine entries rewritten before each use
+            scratch-m44              ; sk_matrix44, affine entries rewritten before each use
+            [scratch-builder #:mutable] ; #f or an sk_textblob_builder (for the Pango shim)
+            scratch-runbuffer)       ; sk_runbuffer
   #:property prop:cpointer 0)
 
 (define (new-gstate)
@@ -1300,7 +1302,16 @@
       (sk_path_new) #f 0.0 0.0 0.0 0.0 'none paint #f
       (make-sk_rect 0.0 0.0 0.0 0.0)
       (malloc 8 'atomic-interior)
-      (m->sk44 identity-m)))
+      (m->sk44 identity-m)
+      #f
+      (make-sk_runbuffer #f #f #f #f)))
+
+;; a text blob builder owned by the context (sk_textblob_builder_make leaves it empty)
+(define (cr-text-builder c)
+  (or (cr-scratch-builder c)
+      (let ([b (sk_textblob_builder_new)])
+        (set-cr-scratch-builder! c b)
+        b)))
 
 (define (cairo_destroy* c)
   (unless (cr-dead? c)
@@ -1323,7 +1334,10 @@
       (set-surface-applied-clip! s '()))
     (surface-release! s)
     (sk_path_delete (cr-path c))
-    (sk_paint_delete (cr-paint c))))
+    (sk_paint_delete (cr-paint c))
+    (when (cr-scratch-builder c)
+      (sk_textblob_builder_delete (cr-scratch-builder c))
+      (set-cr-scratch-builder! c #f))))
 
 (define cairo_destroy ((deallocator) cairo_destroy*))
 (define cairo_create ((allocator cairo_destroy) cairo_create*))
@@ -1398,9 +1412,18 @@
   (set-gstate-source-ctm! g (gstate-ctm g)))
 
 (define (set-source-color! c r g b a)
-  (define p (new-pattern 'solid #:color (vector (fl r) (fl g) (fl b) (fl a))))
-  (set-source! c p)
-  (pattern-release! p))
+  (define gs (cr-gs c))
+  (define old (gstate-source gs))
+  (cond
+    [(and (eq? (pattern-kind old) 'solid) (eqv? (pattern-refcount old) 1))
+     ;; only the current gstate refers to the source (Cairo would release it now), so
+     ;; change it in place instead of allocating a pattern per color change
+     (set-pattern-color! old (vector (fl r) (fl g) (fl b) (fl a)))
+     (set-gstate-source-ctm! gs (gstate-ctm gs))]
+    [else
+     (define p (new-pattern 'solid #:color (vector (fl r) (fl g) (fl b) (fl a))))
+     (set-source! c p)
+     (pattern-release! p)]))
 
 (define/pp (cairo_set_source_rgb c r g b) (set-source-color! c r g b 1.0))
 (define/pp (cairo_set_source_rgba c r g b a) (set-source-color! c r g b a))
@@ -2187,6 +2210,7 @@
            new-font-options
            m-invert m-apply m-mul m-bbox identity-m
            call-with-user-canvas call-with-user-canvas/offset
+           cr-text-builder cr-scratch-runbuffer
            append-user-sk-path!
            recording-target? note-ink!
            make-image-surface surface-release! decode-image-bytes

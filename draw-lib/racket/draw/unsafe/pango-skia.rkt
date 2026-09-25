@@ -940,8 +940,8 @@
      cr
      (lambda (canvas paint dx dy)
        (when color (sk_paint_set_color paint color))
-       (define builder (sk_textblob_builder_new))
-       (define rb (make-sk_runbuffer #f #f #f #f))
+       (define builder (cr-text-builder cr))
+       (define rb (cr-scratch-runbuffer cr))
        (define uy (if snap? (snap y0* sy oy) y0*))
        (sk_textblob_builder_alloc_run_pos_h builder (pfont-sk-font pf) n (fl+ uy dy) #f rb)
        (define gp (sk_runbuffer-glyphs rb))
@@ -955,7 +955,6 @@
                  (set! max-x (flmax max-x x))
                  (set! i (add1 i)))))
        (define blob (sk_textblob_builder_make builder))
-       (sk_textblob_builder_delete builder)
        (when blob
          (sk_canvas_draw_text_blob canvas blob 0.0 0.0 paint)
          (sk_textblob_unref blob))))
