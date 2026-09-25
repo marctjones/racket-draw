@@ -917,41 +917,52 @@
             (values 0.0 0.0)))
       (values 0.0 0.0)))
 
-;; draws glyph ids (uint16 list) with x offsets (flonums, relative) at user (x0, y0)
-(define (draw-glyphs! cr pf glyphs xs x0 y0 [color #f])
-  (define n (length glyphs))
+;; Draws `n` glyphs on the baseline at user (x0, y0). `emit` is called with a procedure
+;; `put!` that it must call exactly `n` times, in order, with a glyph id and that glyph's x
+;; offset (a flonum, relative to x0); the glyphs go straight into the text blob's run.
+(define (draw-glyph-run! cr pf n x0 y0 color emit)
   (when (positive? n)
-    (call-with-user-canvas
+    (define x0* (fl x0))
+    (define y0* (fl y0))
+    (define m (cr-ctm cr))
+    ;; Like Cairo's image backend, put each glyph at a whole device pixel (floor) when
+    ;; the transformation is axis-aligned; otherwise use the exact positions.
+    (define sx (vector-ref m 0))
+    (define sy (vector-ref m 3))
+    (define ox (vector-ref m 4))
+    (define oy (vector-ref m 5))
+    (define snap? (and (fl= (vector-ref m 1) 0.0) (fl= (vector-ref m 2) 0.0)
+                       (not (fl= sx 0.0)) (not (fl= sy 0.0))))
+    (define-syntax-rule (snap v scale off)
+      (fl/ (fl- (flfloor (fl+ (fl+ (fl* v scale) off) 1e-9)) off) scale))
+    (define max-x 0.0)
+    (call-with-user-canvas/offset
      cr
-     (lambda (canvas paint)
+     (lambda (canvas paint dx dy)
        (when color (sk_paint_set_color paint color))
-       (sk_font_set_edging (pfont-sk-font pf) (if (pfont-aa? pf) SK_EDGING_ANTIALIAS SK_EDGING_ALIAS))
        (define builder (sk_textblob_builder_new))
        (define rb (make-sk_runbuffer #f #f #f #f))
-       (sk_textblob_builder_alloc_run_pos builder (pfont-sk-font pf) n #f rb)
+       (define uy (if snap? (snap y0* sy oy) y0*))
+       (sk_textblob_builder_alloc_run_pos_h builder (pfont-sk-font pf) n (fl+ uy dy) #f rb)
        (define gp (sk_runbuffer-glyphs rb))
        (define pp (sk_runbuffer-pos rb))
-       ;; Like Cairo's image backend, put each glyph at a whole device pixel (floor) when
-       ;; the transformation is axis-aligned; otherwise use the exact positions.
-       (define m (cr-ctm cr))
-       (define snap? (and (zero? (vector-ref m 1)) (zero? (vector-ref m 2))
-                          (not (zero? (vector-ref m 0))) (not (zero? (vector-ref m 3)))))
-       (define (snap v scale off)
-         (/ (- (floor (+ (* v scale) off 1e-9)) off) scale))
-       (define uy (if snap? (snap (fl y0) (vector-ref m 3) (vector-ref m 5)) (fl y0)))
-       (for ([g (in-list glyphs)] [x (in-list xs)] [i (in-naturals)])
-         (ptr-set! gp _uint16 i g)
-         (ptr-set! pp _float (* 2 i) (fl (if snap? (snap (+ x0 x) (vector-ref m 0) (vector-ref m 4)) (+ x0 x))))
-         (ptr-set! pp _float (add1 (* 2 i)) (fl uy)))
+       (define i 0)
+       (emit (lambda (g x)
+               (when (< i n)
+                 (define ux (fl+ x0* x))
+                 (ptr-set! gp _uint16 i g)
+                 (ptr-set! pp _float i (fl+ dx (if snap? (snap ux sx ox) ux)))
+                 (set! max-x (flmax max-x x))
+                 (set! i (add1 i)))))
        (define blob (sk_textblob_builder_make builder))
        (sk_textblob_builder_delete builder)
        (when blob
          (sk_canvas_draw_text_blob canvas blob 0.0 0.0 paint)
          (sk_textblob_unref blob))))
     (when (recording-target? cr)
-      (define w (if (null? xs) 0.0 (+ (apply max xs) (pfont-size pf))))
-      (define-values (l t r b) (m-bbox (cr-ctm cr) (fl x0) (fl (- y0 (pfont-ascent pf)))
-                                       (fl (+ x0 w)) (fl (+ y0 (pfont-descent pf)))))
+      (define w (+ max-x (pfont-size pf)))
+      (define-values (l t r b) (m-bbox (cr-ctm cr) x0* (fl (- y0* (pfont-ascent pf)))
+                                       (fl (+ x0* w)) (fl (+ y0* (pfont-descent pf)))))
       (note-ink! cr l t r b))))
 
 (define (fill-user-rect! cr x y w h color)
@@ -984,14 +995,27 @@
              (loop (add1 i) (+ x a) (cons 0 gs) (cons x xs))]
             [else (loop (add1 i) (+ x a) (cons g gs) (cons x xs))])))))
 
+;; the number of glyphs that draw something (all but empty ones; unknown glyphs draw
+;; the .notdef glyph 0)
+(define (visible-count glyphs)
+  (for/sum ([g (in-vector glyphs)]) (if (= g PANGO_GLYPH_EMPTY) 0 1)))
+
 (define (show-line! cr l x0 y0)
   (define r (compute! l))
   (define color (foreground-color l))
   (define x-end
-    (for/fold ([x x0]) ([rn (in-list (computed-runs r))])
-      (define-values (gs xs w) (visible-glyphs+xs (run-glyphs rn) (run-advances rn)))
-      (draw-glyphs! cr (run-font rn) gs xs x y0 color)
-      (+ x w)))
+    (for/fold ([x (fl x0)]) ([rn (in-list (computed-runs r))])
+      (define glyphs (run-glyphs rn))
+      (define advances (run-advances rn))
+      (draw-glyph-run! cr (run-font rn) (visible-count glyphs) x y0 color
+                       (lambda (put!)
+                         (for/fold ([gx 0.0]) ([g (in-vector glyphs)] [a (in-vector advances)])
+                           (cond
+                             [(= g PANGO_GLYPH_EMPTY) (void)]
+                             [(positive? (bitwise-and g PANGO_GLYPH_UNKNOWN_FLAG)) (put! 0 gx)]
+                             [else (put! g gx)])
+                           (fl+ gx a))))
+      (fl+ x (for/fold ([w 0.0]) ([a (in-vector advances)]) (fl+ w a)))))
   (define ul (attrs-ref (layout-attrs l) 'underline PANGO_UNDERLINE_NONE))
   (unless (= ul PANGO_UNDERLINE_NONE)
     (define f (layout-font l))
@@ -1009,21 +1033,25 @@
 (define/p (pango_cairo_show_glyph_string cr f gs)
   (define pf (->pfont f))
   (when pf
+    ;; read the glyph infos in place (dc.rkt's fast path for per-character drawing)
     (define n (PangoGlyphString-num_glyphs gs))
     (define infos (PangoGlyphString-glyphs gs))
-    (define sz (ctype-sizeof _PangoGlyphInfo))
+    (define-syntax-rule (glyph-at i) (ptr-ref infos _uint32 'abs (* i glyph-info-size)))
+    (define-syntax-rule (width-at i) (ptr-ref infos _int32 'abs (+ 4 (* i glyph-info-size))))
     (define-values (x0 y0) (current-user-point cr))
-    (define-values (glyphs xs)
-      (for/fold ([glyphs '()] [xs '()] [x 0.0] #:result (values (reverse glyphs) (reverse xs)))
-                ([i (in-range n)])
-        (define p (ptr-add infos (* i sz)))
-        (define g (ptr-ref p _uint32 0))
-        (define w (/ (ptr-ref p _int32 1) (exact->inexact PANGO_SCALE)))
-        (cond
-          [(= g PANGO_GLYPH_EMPTY) (values glyphs xs (+ x w))]
-          [(positive? (bitwise-and g PANGO_GLYPH_UNKNOWN_FLAG)) (values (cons 0 glyphs) (cons x xs) (+ x w))]
-          [else (values (cons g glyphs) (cons x xs) (+ x w))])))
-    (draw-glyphs! cr pf glyphs xs x0 y0)))
+    (define visible (for/sum ([i (in-range n)]) (if (= (glyph-at i) PANGO_GLYPH_EMPTY) 0 1)))
+    (draw-glyph-run! cr pf visible x0 y0 #f
+                     (lambda (put!)
+                       (for/fold ([x 0.0]) ([i (in-range n)])
+                         (define g (glyph-at i))
+                         (cond
+                           [(= g PANGO_GLYPH_EMPTY) (void)]
+                           [(positive? (bitwise-and g PANGO_GLYPH_UNKNOWN_FLAG)) (put! 0 x)]
+                           [else (put! g x)])
+                         (fl+ x (fl/ (->fl (width-at i)) pango-scale-fl)))))))
+
+(define glyph-info-size (ctype-sizeof _PangoGlyphInfo))
+(define pango-scale-fl (exact->inexact PANGO_SCALE))
 
 (define/p (pango_cairo_layout_line_path cr ln)
   (define l (line-layout ln))
