@@ -175,6 +175,23 @@
            (send dc set-scale 3 3)
            (send dc draw-bitmap-section cb 15 22 0 0 16 16)
            (send dc draw-bitmap cb 35 22 'solid (send the-color-database find-color "black") m)))
+   ;; the Skia backend reuses the scaled image for repeated draws of an unchanged bitmap:
+   ;; draws after changing the bitmap (by pixels and by drawing) must show the change
+   (cons 'bitmaps-repeated
+         (lambda (dc)
+           (define cb (checker-bitmap #t))
+           (define cdc (send cb make-dc))
+           (define (row y)
+             (for ([x '(2 22 42 62)]) (send dc draw-bitmap cb x y)))
+           (send dc set-scale 1.5 1.5)
+           (for ([sm '(smoothed unsmoothed)] [y0 '(2 42)])
+             (send dc set-smoothing sm)
+             (row y0)
+             (send cb set-argb-pixels 4 4 4 4 (make-bytes 64 255))
+             (row (+ y0 13))
+             (send cdc set-brush "green" 'solid)
+             (send cdc draw-ellipse 8 0 8 8)
+             (row (+ y0 26)))))
    (cons 'paths-arcs
          (lambda (dc)
            (send dc set-smoothing 'smoothed)

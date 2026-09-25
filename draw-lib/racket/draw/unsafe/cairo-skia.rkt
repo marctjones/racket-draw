@@ -22,6 +22,7 @@
 ;; and should not raise for ordinary inputs.
 (require ffi/unsafe
          ffi/unsafe/alloc
+         ffi/unsafe/atomic
          racket/flonum
          racket/math
          "skia.rkt"
@@ -372,6 +373,7 @@
 (define (free-surface! s)
   (case (surface-kind s)
     [(image)
+     (scaled-forget-surface! s)
      (release-cg! s)
      (when (surface-shared-image s) (sk_image_unref (surface-shared-image s)))
      (set-surface-shared-image! s #f)
@@ -1046,15 +1048,171 @@
                 (sk_paint_set_color paint (if (fl= alpha 1.0) #xFF000000 (argb alpha 0.0 0.0 0.0)))
                 (define-values (l t) (m-apply D 0.0 0.0))
                 (define-values (r b) (m-apply D w h))
-                (set-sk_rect-left! dst l)
-                (set-sk_rect-top! dst t)
-                (set-sk_rect-right! dst r)
-                (set-sk_rect-bottom! dst b)
-                (sk_canvas_draw_image_rect canvas img #f dst
-                                           (filter->sampling (pattern-filter src)) paint)
+                (define sampling (filter->sampling (pattern-filter src)))
+                (define scaled
+                  (and (not (and (fl= (m-xx D) 1.0) (fl= (m-yy D) 1.0)))
+                       (not (recording-target? c))
+                       (= (gstate-op g) CAIRO_OPERATOR_OVER)
+                       (not (need-image-copy? c s))
+                       (scaled-image-for s D (pattern-filter src) sampling
+                                         (not (= (gstate-antialias g) CAIRO_ANTIALIAS_NONE)))))
+                (cond
+                  [scaled
+                   ;; (the shim normally runs in atomic mode already; the cache is shared)
+                   (start-atomic)
+                   (sk_canvas_draw_image canvas (scaled-image scaled)
+                                         (flfloor l) (flfloor t) nearest-sampling paint)
+                   (end-atomic)]
+                  [else
+                   (set-sk_rect-left! dst l)
+                   (set-sk_rect-top! dst t)
+                   (set-sk_rect-right! dst r)
+                   (set-sk_rect-bottom! dst b)
+                   (sk_canvas_draw_image_rect canvas img #f dst sampling paint)])
                 (sk_image_unref img)
                 (when (recording-target? c) (note-ink! c l t r b))
                 #t)))))
+
+;; ------------------------------------------------------------------------
+;; Reused scaled images
+;;
+;; Skia's software bilinear sampling is several times slower than pixman's (with the
+;; libSkiaSharp build used, ~4.7 vs ~1.4 ns per destination pixel on Apple silicon; nearest
+;; ~1.5 vs ~0.8), and programs tend to draw the same bitmap at the same scale again and
+;; again (every repaint). So when an image surface is drawn scaled with OVER a second time
+;; with the same scale, filter, antialiasing and sub-pixel phase, the scaled source is drawn
+;; once into an offscreen image and later draws composite that image 1:1 (Skia's sprite
+;; blitter). The offscreen holds what the direct draw composites (the filtered source times
+;; the edge coverage, premultiplied), so the pixels are the same up to one rounding step.
+;; Each entry keeps a copy of the source's pixels and is used only while the source still
+;; has exactly those pixels (compared with memcmp, which costs a fraction of the sampling),
+;; so pixels written directly are noticed without relying on cairo_surface_mark_dirty. A
+;; source that changed between two draws is not cached again.
+
+(struct scaled (key src copy nbytes image pixels [stamp #:mutable]))
+
+(define memcmp (get-ffi-obj 'memcmp #f (_fun _pointer _pointer _size -> _int) (lambda () #f)))
+
+(define scaled-cache (make-hash))         ; key -> scaled
+(define scaled-seen (make-hash))          ; key -> 'once or 'volatile
+(define scaled-sources (make-weak-hasheq)) ; surfaces that may appear in the tables
+(define scaled-bytes 0)
+(define scaled-clock 0)
+(define SCALED-MAX-BYTES (* 32 1024 1024))
+(define SCALED-MAX-ENTRIES 128)
+(define SCALED-MAX-SEEN 1024)
+(define SCALED-MAX-SOURCE-BYTES (* 4 1024 1024))
+(define SCALED-MAX-DEST-PIXELS (* 1024 1024))
+
+;; the entry to composite 1:1 for drawing image surface `s` with D (axis-aligned, positive
+;; scales; pattern space -> device), or #f to draw directly
+(define (scaled-image-for s D filter sampling aa?)
+  (start-atomic)
+  (begin0
+    (scaled-image-for* s D filter sampling aa?)
+    (end-atomic)))
+
+(define (scaled-image-for* s D filter sampling aa?)
+  (define x0 (m-x0 D))
+  (define y0 (m-y0 D))
+  (define key (vector s (m-xx D) (m-yy D) (fl- x0 (flfloor x0)) (fl- y0 (flfloor y0)) filter aa?))
+  (define e (hash-ref scaled-cache key #f))
+  (cond
+    [(not memcmp) #f]
+    [(not (memv (surface-format s) (list CAIRO_FORMAT_ARGB32 CAIRO_FORMAT_RGB24))) #f]
+    [e
+     (cond
+       [(zero? (memcmp (scaled-copy e) (surface-pixels s) (* (surface-stride s) (surface-height s))))
+        (set! scaled-clock (add1 scaled-clock))
+        (set-scaled-stamp! e scaled-clock)
+        e]
+       [else
+        (scaled-drop! e)
+        (hash-set! scaled-seen key 'volatile)
+        #f])]
+    [else
+     (case (hash-ref scaled-seen key #f)
+       [(once) (make-scaled! key s D sampling aa?)]
+       [(volatile) #f]
+       [else
+        (when ((hash-count scaled-seen) . >= . SCALED-MAX-SEEN) (hash-clear! scaled-seen))
+        (hash-set! scaled-seen key 'once)
+        (hash-set! scaled-sources s #t)
+        #f])]))
+
+(define (make-scaled! key s D sampling aa?)
+  (define fx (vector-ref key 3))
+  (define fy (vector-ref key 4))
+  (define r (fl+ fx (fl* (m-xx D) (fl (surface-width s)))))
+  (define b (fl+ fy (fl* (m-yy D) (fl (surface-height s)))))
+  (define tw (fl->exact-integer (flceiling r)))
+  (define th (fl->exact-integer (flceiling b)))
+  (define n (* (surface-stride s) (surface-height s)))
+  (and (<= (* tw th) SCALED-MAX-DEST-PIXELS)
+       (<= n SCALED-MAX-SOURCE-BYTES)
+       (let* ([stride (* 4 tw)]
+              [size (* stride th)]
+              [px (malloc (max 4 size) 'raw)]
+              [info (make-sk_imageinfo #f tw th SK_COLORTYPE_BGRA8888 SK_ALPHATYPE_PREMUL)]
+              [sk (sk_surface_new_raster_direct info px stride #f #f #f)])
+         (cond
+           [(not sk) (free px) #f]
+           [else
+            (define cv (sk_surface_get_canvas sk))
+            (sk_canvas_clear cv 0)
+            (define p (sk_paint_new))
+            (sk_paint_set_antialias p aa?)
+            (sk_paint_set_color p #xFF000000)
+            (define img (surface-image s #f))
+            (sk_canvas_draw_image_rect cv img #f (make-sk_rect fx fy r b) sampling p)
+            (sk_image_unref img)
+            (sk_paint_delete p)
+            (sk_surface_unref sk)
+            (define pm (sk_pixmap_new_with_params info px stride))
+            (define timg (sk_image_new_raster pm #f #f))
+            (sk_pixmap_destructor pm)
+            (define copy (malloc (max 4 n) 'raw))
+            (memcpy copy (surface-pixels s) n)
+            (set! scaled-clock (add1 scaled-clock))
+            (define e (scaled key s copy (+ n size) timg px scaled-clock))
+            (hash-set! scaled-cache key e)
+            (hash-set! scaled-sources s #t)
+            (set! scaled-bytes (+ scaled-bytes (scaled-nbytes e)))
+            (let loop ()
+              (when (and ((hash-count scaled-cache) . > . 1)
+                         (or (scaled-bytes . > . SCALED-MAX-BYTES)
+                             ((hash-count scaled-cache) . > . SCALED-MAX-ENTRIES)))
+                (scaled-drop! (for/fold ([old #f]) ([v (in-hash-values scaled-cache)])
+                                (if (or (not old) (< (scaled-stamp v) (scaled-stamp old))) v old)))
+                (loop)))
+            e]))))
+
+(define (scaled-drop! e)
+  (hash-remove! scaled-cache (scaled-key e))
+  (set! scaled-bytes (- scaled-bytes (scaled-nbytes e)))
+  (sk_image_unref (scaled-image e))
+  (free (scaled-pixels e))
+  (free (scaled-copy e)))
+
+;; a surface's memory is about to go away
+(define (scaled-forget-surface! s)
+  (when (hash-ref scaled-sources s #f)
+    (start-atomic)
+    (hash-remove! scaled-sources s)
+    (scaled-forget-surface!* s)
+    (end-atomic)))
+
+(define (scaled-forget-surface!* s)
+  (unless (zero? (hash-count scaled-cache))
+    (for ([e (in-list (for/list ([e (in-hash-values scaled-cache)]
+                                 #:when (eq? (scaled-src e) s))
+                        e))])
+      (scaled-drop! e)))
+  (unless (zero? (hash-count scaled-seen))
+    (for ([k (in-list (for/list ([k (in-hash-keys scaled-seen)]
+                                 #:when (eq? (vector-ref k 0) s))
+                        k))])
+      (hash-remove! scaled-seen k))))
 
 (define (do-paint c alpha #:mask [mask #f] #:mask-ctm [mask-ctm #f])
   (define canvas (sync-canvas! c))
@@ -1191,9 +1349,23 @@
 
 (define (set-ctm! c m) (set-gstate-ctm! (cr-gs c) m))
 
-(define/pp (cairo_translate c tx ty) (set-ctm! c (m-mul (m-translate (fl tx) (fl ty)) (cr-ctm c))))
-(define/pp (cairo_scale c sx sy) (set-ctm! c (m-mul (m-scale (fl sx) (fl sy)) (cr-ctm c))))
-(define/pp (cairo_rotate c a) (set-ctm! c (m-mul (m-rotate (fl a)) (cr-ctm c))))
+;; Translations by 0, scales by 1 and rotations by 0 (as racket/draw applies for every
+;; matrix reset, and for each clipping region) leave the matrix alone.
+(define-syntax-rule (unless-identity [v id] ... body)
+  (unless (and (fl= v id) ...) body))
+
+(define/pp (cairo_translate c tx ty)
+  (let ([tx (fl tx)] [ty (fl ty)])
+    (unless-identity [tx 0.0] [ty 0.0]
+      (set-ctm! c (m-mul (m-translate tx ty) (cr-ctm c))))))
+(define/pp (cairo_scale c sx sy)
+  (let ([sx (fl sx)] [sy (fl sy)])
+    (unless-identity [sx 1.0] [sy 1.0]
+      (set-ctm! c (m-mul (m-scale sx sy) (cr-ctm c))))))
+(define/pp (cairo_rotate c a)
+  (let ([a (fl a)])
+    (unless-identity [a 0.0]
+      (set-ctm! c (m-mul (m-rotate a) (cr-ctm c))))))
 (define/pp (cairo_transform c mp) (set-ctm! c (m-mul (cm->m mp) (cr-ctm c))))
 (define/pp (cairo_identity_matrix c) (set-ctm! c identity-m))
 (define/pp (cairo_get_matrix c mp) (m->cm! (cr-ctm c) mp))
@@ -1201,9 +1373,18 @@
 
 (define/pp (cairo_matrix_init_translate mp tx ty) (m->cm! (m-translate (fl tx) (fl ty)) mp))
 (define/pp (cairo_matrix_init mp xx yx xy yy x0 y0) (m->cm! (vector (fl xx) (fl yx) (fl xy) (fl yy) (fl x0) (fl y0)) mp))
-(define/pp (cairo_matrix_translate mp tx ty) (m->cm! (m-mul (m-translate (fl tx) (fl ty)) (cm->m mp)) mp))
-(define/pp (cairo_matrix_scale mp sx sy) (m->cm! (m-mul (m-scale (fl sx) (fl sy)) (cm->m mp)) mp))
-(define/pp (cairo_matrix_rotate mp a) (m->cm! (m-mul (m-rotate (fl a)) (cm->m mp)) mp))
+(define/pp (cairo_matrix_translate mp tx ty)
+  (let ([tx (fl tx)] [ty (fl ty)])
+    (unless-identity [tx 0.0] [ty 0.0]
+      (m->cm! (m-mul (m-translate tx ty) (cm->m mp)) mp))))
+(define/pp (cairo_matrix_scale mp sx sy)
+  (let ([sx (fl sx)] [sy (fl sy)])
+    (unless-identity [sx 1.0] [sy 1.0]
+      (m->cm! (m-mul (m-scale sx sy) (cm->m mp)) mp))))
+(define/pp (cairo_matrix_rotate mp a)
+  (let ([a (fl a)])
+    (unless-identity [a 0.0]
+      (m->cm! (m-mul (m-rotate a) (cm->m mp)) mp))))
 (define/pp (cairo_matrix_multiply r a b) (m->cm! (m-mul (cm->m a) (cm->m b)) r))
 
 ;; ------------------------------------------------------------------------
