@@ -287,8 +287,9 @@
              [_ (begin
                   (sk_font_set_embolden f (tfrec-synth-bold? rec))
                   (sk_font_set_edging f (if aa? SK_EDGING_ANTIALIAS SK_EDGING_ALIAS))
-                  (sk_font_set_hinting f (if hinted? SK_HINTING_SLIGHT SK_HINTING_NONE))
-                  (sk_font_set_subpixel f (not hinted?))
+                  ;; hinting affects CoreText rasterization weight; SLIGHT matches Cairo-Quartz best
+                  (sk_font_set_hinting f SK_HINTING_SLIGHT)
+                  (sk_font_set_subpixel f #f)
                   (sk_font_set_linear_metrics f #t))]
              [m (make-sk_fontmetrics 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)]
              [_ (sk_font_get_metrics f m)]
@@ -875,14 +876,22 @@
        (sk_textblob_builder_alloc_run_pos builder (pfont-sk-font pf) n #f rb)
        (define gp (sk_runbuffer-glyphs rb))
        (define pp (sk_runbuffer-pos rb))
+       ;; Like Cairo's image backend, put each glyph at a whole device pixel (floor) when
+       ;; the transformation is axis-aligned; otherwise use the exact positions.
+       (define m (cr-ctm cr))
+       (define snap? (and (zero? (vector-ref m 1)) (zero? (vector-ref m 2))
+                          (not (zero? (vector-ref m 0))) (not (zero? (vector-ref m 3)))))
+       (define (snap v scale off)
+         (/ (- (floor (+ (* v scale) off 1e-9)) off) scale))
+       (define uy (if snap? (snap (fl y0) (vector-ref m 3) (vector-ref m 5)) (fl y0)))
        (for ([g (in-list glyphs)] [x (in-list xs)] [i (in-naturals)])
          (ptr-set! gp _uint16 i g)
-         (ptr-set! pp _float (* 2 i) (fl x))
-         (ptr-set! pp _float (add1 (* 2 i)) 0.0))
+         (ptr-set! pp _float (* 2 i) (fl (if snap? (snap (+ x0 x) (vector-ref m 0) (vector-ref m 4)) (+ x0 x))))
+         (ptr-set! pp _float (add1 (* 2 i)) (fl uy)))
        (define blob (sk_textblob_builder_make builder))
        (sk_textblob_builder_delete builder)
        (when blob
-         (sk_canvas_draw_text_blob canvas blob (fl x0) (fl y0) paint)
+         (sk_canvas_draw_text_blob canvas blob 0.0 0.0 paint)
          (sk_textblob_unref blob))))
     (when (recording-target? cr)
       (define w (if (null? xs) 0.0 (+ (apply max xs) (pfont-size pf))))

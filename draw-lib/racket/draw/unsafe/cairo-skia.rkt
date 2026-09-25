@@ -747,35 +747,41 @@
   (set-cr-has-cp?! c #f)
   (set-cr-last-op! c 'none))
 
+;; A move_to is kept pending (last-op 'move, or 'close for the implicit move back to the
+;; subpath's start) and only reaches the Skia path when a segment follows, so that
+;; consecutive move_to's replace each other as in Cairo.
 (define (dev-move-to! c x y)
-  (sk_path_move_to (cr-path c) x y)
   (set-cr-has-cp?! c #t)
   (set-cr-cp-x! c x) (set-cr-cp-y! c y)
   (set-cr-move-x! c x) (set-cr-move-y! c y)
   (set-cr-last-op! c 'move))
 
+(define (flush-move! c)
+  (when (memq (cr-last-op c) '(move close))
+    (sk_path_move_to (cr-path c) (cr-move-x c) (cr-move-y c))))
+
 (define (dev-line-to! c x y)
   (cond
     [(not (cr-has-cp? c)) (dev-move-to! c x y)]
-    [(and (not (eq? (cr-last-op c) 'move))
+    [(and (not (memq (cr-last-op c) '(move close)))
           (fl= x (cr-cp-x c)) (fl= y (cr-cp-y c)))
      ;; degenerate segment: Cairo drops it
      (void)]
     [else
-     (when (eq? (cr-last-op c) 'close) (sk_path_move_to (cr-path c) (cr-move-x c) (cr-move-y c)))
+     (flush-move! c)
      (sk_path_line_to (cr-path c) x y)
      (set-cr-cp-x! c x) (set-cr-cp-y! c y)
      (set-cr-last-op! c 'line)]))
 
 (define (dev-curve-to! c x1 y1 x2 y2 x3 y3)
   (unless (cr-has-cp? c) (dev-move-to! c x1 y1))
-  (when (eq? (cr-last-op c) 'close) (sk_path_move_to (cr-path c) (cr-move-x c) (cr-move-y c)))
+  (flush-move! c)
   (sk_path_cubic_to (cr-path c) x1 y1 x2 y2 x3 y3)
   (set-cr-cp-x! c x3) (set-cr-cp-y! c y3)
   (set-cr-last-op! c 'curve))
 
 (define (dev-close! c)
-  (when (and (cr-has-cp? c) (not (memq (cr-last-op c) '(none close))))
+  (when (and (cr-has-cp? c) (memq (cr-last-op c) '(line curve)))
     (sk_path_close (cr-path c))
     (set-cr-cp-x! c (cr-move-x c)) (set-cr-cp-y! c (cr-move-y c))
     (set-cr-last-op! c 'close)))
@@ -1345,28 +1351,29 @@
   (define (pt i) (m-apply inv (fl (ptr-ref pts _float (* 2 i))) (fl (ptr-ref pts _float (add1 (* 2 i))))))
   ;; collect elements: (list 'move x y) ...
   (define elems
-    (let loop ([acc '()] [start #f] [pending-close? #f])
+    (let loop ([acc '()])
       (define v (sk_path_rawiter_next it pts))
-      (define (flush-close acc)
-        (if (and pending-close? start)
-            (cons (list 'move (car start) (cdr start)) acc)
-            acc))
       (cond
-        [(= v SK_VERB_DONE) (reverse (flush-close acc))]
+        [(= v SK_VERB_DONE)
+         ;; a pending move_to (including the one after close_path) is part of Cairo's path
+         (reverse (if (memq (cr-last-op c) '(move close))
+                      (let-values ([(x y) (m-apply inv (cr-move-x c) (cr-move-y c))])
+                        (cons (list 'move x y) acc))
+                      acc))]
         [(= v SK_VERB_MOVE)
          (define-values (x y) (pt 0))
-         (loop (cons (list 'move x y) acc) (cons x y) #f)]
+         (loop (cons (list 'move x y) acc))]
         [(= v SK_VERB_LINE)
          (define-values (x y) (pt 1))
-         (loop (cons (list 'line x y) (flush-close acc)) start #f)]
+         (loop (cons (list 'line x y) acc))]
         [(= v SK_VERB_CUBIC)
          (define-values (x1 y1) (pt 1))
          (define-values (x2 y2) (pt 2))
          (define-values (x3 y3) (pt 3))
-         (loop (cons (list 'curve x1 y1 x2 y2 x3 y3) (flush-close acc)) start #f)]
+         (loop (cons (list 'curve x1 y1 x2 y2 x3 y3) acc))]
         [(= v SK_VERB_CLOSE)
-         (loop (cons (list 'close) (flush-close acc)) start #t)]
-        [else (loop acc start pending-close?)])))
+         (loop (cons (list 'close) acc))]
+        [else (loop acc)])))
   (sk_path_rawiter_destroy it)
   (define n (for/sum ([e (in-list elems)])
               (case (car e) [(move line) 2] [(curve) 4] [(close) 1])))
