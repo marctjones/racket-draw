@@ -511,6 +511,8 @@
 ;; Makes the target's canvas carry exactly this context's clip; returns the canvas.
 (define (sync-canvas! c)
   (define s (cr-target c))
+  (when (and (eq? (surface-kind s) 'pdf) (not (surface-canvas s)) (surface-recorder s))
+    (pdf-begin-page! s))
   (define canvas (surface-canvas s))
   (when canvas
     (define clip (gstate-clip (cr-gs c)))
@@ -1767,7 +1769,7 @@
                       '() 1 doc #f #f #f #f #f)))
   (surface-prop-set! s 'stream ws)
   (surface-prop-set! s 'proc proc)
-  (pdf-begin-page! s)
+  ;; pages begin lazily, on the first drawing or show_page
   s)
 
 (define (pdf-begin-page! s)
@@ -1777,9 +1779,10 @@
   (set-surface-applied-clip! s '()))
 
 (define (pdf-next-page! s)
-  (when (surface-canvas s)
+  (when (surface-recorder s)
+    (unless (surface-canvas s) (pdf-begin-page! s))
     (sk_document_end_page (surface-recorder s))
-    (pdf-begin-page! s)))
+    (set-surface-canvas! s #f)))
 
 (define (pdf-finish! s)
   (define doc (surface-recorder s))
