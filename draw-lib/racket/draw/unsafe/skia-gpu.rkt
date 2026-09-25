@@ -129,11 +129,19 @@
        (list (bytes-ref b 3) (bytes-ref b 2) (bytes-ref b 1) (bytes-ref b 0))))
 (define (release-render-target sk) (sk_surface_unref sk))
 
-;; Draws a gpu-bitmap's pixels (device pixels, unscaled) at device position x, y.
-(define (draw-gpu-bitmap! canvas bm x y)
+;; Draws a gpu-bitmap's pixels (device pixels, unscaled) at device position x, y, with
+;; opacity alpha.
+(define (draw-gpu-bitmap! canvas bm x y [alpha 1.0])
   (define sk (send bm get-sk-surface))
   (when sk
-    (sk_surface_draw sk canvas (exact->inexact x) (exact->inexact y) #f)))
+    (cond
+      [(>= alpha 1.0) (sk_surface_draw sk canvas (exact->inexact x) (exact->inexact y) #f)]
+      [(<= alpha 0.0) (void)]
+      [else
+       (define p (sk_paint_new))
+       (sk_paint_set_color p (arithmetic-shift (inexact->exact (round (* 255 alpha))) 24))
+       (sk_surface_draw sk canvas (exact->inexact x) (exact->inexact y) p)
+       (sk_paint_delete p)])))
 
 ;; Copies rectangles of a gpu-bitmap's pixels to the same place in `canvas` (device pixels,
 ;; SRC, nearest: exact copies). rects: list of #(l t r b) integers.
