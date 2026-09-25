@@ -158,13 +158,14 @@
   (cpointer-push-tag! p tag)
   p)
 
-(define (clamp01 v) (cond [(< v 0.0) 0.0] [(> v 1.0) 1.0] [else v]))
+(define (clamp01 v) (cond [(fl< v 0.0) 0.0] [(fl> v 1.0) 1.0] [else v]))
 
 (define (argb a r g b)
-  (bitwise-ior (arithmetic-shift (inexact->exact (round (* 255.0 (clamp01 a)))) 24)
-               (arithmetic-shift (inexact->exact (round (* 255.0 (clamp01 r)))) 16)
-               (arithmetic-shift (inexact->exact (round (* 255.0 (clamp01 g)))) 8)
-               (inexact->exact (round (* 255.0 (clamp01 b))))))
+  (define-syntax-rule (byte v) (fl->exact-integer (flround (fl* 255.0 (clamp01 (fl v))))))
+  (bitwise-ior (arithmetic-shift (byte a) 24)
+               (arithmetic-shift (byte r) 16)
+               (arithmetic-shift (byte g) 8)
+               (byte b)))
 
 ;; Affine matrices as immutable flvectors-in-vectors: #(xx yx xy yy x0 y0)
 ;; x' = xx*x + xy*y + x0 ; y' = yx*x + yy*y + y0
@@ -267,7 +268,9 @@
                  extents                  ; recording: #f (unbounded) or (vector x y w h)
                  [quartz? #:mutable]
                  [cg #:mutable]
-                 [props #:mutable])       ; hash for rarely used state
+                 [props #:mutable]        ; hash for rarely used state
+                 [shared-image #:auto #:mutable]) ; image: #f or an sk_image sharing `pixels`
+  #:auto-value #f
   #:property prop:cpointer 0)
 
 (define surface-registry (make-weak-hasheqv))
@@ -370,6 +373,8 @@
   (case (surface-kind s)
     [(image)
      (release-cg! s)
+     (when (surface-shared-image s) (sk_image_unref (surface-shared-image s)))
+     (set-surface-shared-image! s #f)
      (when (surface-sk s) (sk_surface_unref (surface-sk s)))
      (when (surface-pixels s) (free (surface-pixels s)))]
     [(recording)
@@ -399,17 +404,27 @@
   (set-surface-applied-clip! s (gensym)) ; force re-install of any clip
   pic)
 
-;; An sk_image for an image surface. `copy?` makes a snapshot; otherwise the image
-;; shares the surface's pixels (valid only while the surface's memory is).
+;; An sk_image for an image surface (the caller unrefs it). `copy?` makes a snapshot;
+;; otherwise the image shares the surface's pixels (valid only while the surface's memory
+;; is). The shared image is made once per surface: on the CPU, Skia reads a raster
+;; image's pixels when it draws, so later changes to the pixels show, as with Cairo.
 (define (surface-image s copy?)
-  (define info (format->imageinfo (surface-format s) (surface-width s) (surface-height s)))
   (cond
-    [copy? (sk_image_new_raster_copy info (surface-pixels s) (surface-stride s))]
+    [copy?
+     (define info (format->imageinfo (surface-format s) (surface-width s) (surface-height s)))
+     (sk_image_new_raster_copy info (surface-pixels s) (surface-stride s))]
+    [(surface-shared-image s)
+     => (lambda (img) (sk_image_ref img) img)]
     [else
+     (define info (format->imageinfo (surface-format s) (surface-width s) (surface-height s)))
      (define pm (sk_pixmap_new_with_params info (surface-pixels s) (surface-stride s)))
-     (begin0
-       (sk_image_new_raster pm #f #f)
-       (sk_pixmap_destructor pm))]))
+     (define img (sk_image_new_raster pm #f #f))
+     (sk_pixmap_destructor pm)
+     (when img
+       (sk_image_ref img)
+       (set-surface-shared-image! s img))
+     img]))
+
 
 ;; ------------------------------------------------------------------------
 ;; Patterns
@@ -487,7 +502,12 @@
             [move-x #:mutable] [move-y #:mutable]   ; device space
             [last-op #:mutable]      ; 'none 'move 'line 'curve 'close
             [paint #:mutable]
-            [dead? #:mutable])
+            [dead? #:mutable]
+            ;; per-context scratch memory for Skia out-parameters and arguments (a context
+            ;; is used by one thread at a time), so that drawing allocates less
+            scratch-rect             ; sk_rect
+            scratch-flag             ; 1 byte (a C bool)
+            scratch-m44)             ; sk_matrix44, affine entries rewritten before each use
   #:property prop:cpointer 0)
 
 (define (new-gstate)
@@ -742,8 +762,42 @@
                (sk_paint_set_color paint (argb alpha 0.0 0.0 0.0))
                paint))])]))
 
-(define (set-canvas-matrix! canvas m)
-  (sk_canvas_set_matrix canvas (m->sk44 m)))
+(define (set-canvas-matrix! c canvas m)
+  (define s (cr-scratch-m44 c))
+  (set-sk_matrix44-m00! s (m-xx m))
+  (set-sk_matrix44-m01! s (m-yx m))
+  (set-sk_matrix44-m10! s (m-xy m))
+  (set-sk_matrix44-m11! s (m-yy m))
+  (set-sk_matrix44-m30! s (m-x0 m))
+  (set-sk_matrix44-m31! s (m-y0 m))
+  (sk_canvas_set_matrix canvas s))
+
+;; #t when `m` is a translation (glyphs and strokes then need no canvas matrix)
+(define (m-translation? m)
+  (and (fl= (m-xx m) 1.0) (fl= (m-yy m) 1.0) (fl= (m-yx m) 0.0) (fl= (m-xy m) 0.0)))
+
+;; The factor s > 0 when `m` scales uniformly by s (possibly with reflections) and
+;; translates: then a pen stroked in user space equals the device-space path stroked with
+;; the pen scaled by s. Otherwise #f.
+(define (m-uniform-scale m)
+  (and (fl= (m-yx m) 0.0) (fl= (m-xy m) 0.0)
+       (let ([s (flabs (m-xx m))])
+         (and (fl= s (flabs (m-yy m)))
+              (fl> s 0.0)
+              s))))
+
+;; Draws the device-space path `p`: as a rectangle when it is one (Skia's rectangle
+;; blitters are about twice as fast as its path rasterizer), else as a path.
+;; `mode`: 'fill; 'stroke (the rectangle's outline must be closed); or #f to always draw
+;; a path (a dashed stroke, whose dashes start where the path starts).
+(define (draw-device-path! c canvas p paint mode)
+  (define r (cr-scratch-rect c))
+  (define flag (cr-scratch-flag c))
+  (if (and mode
+           (sk_path_is_rect p r #f flag)
+           (or (eq? mode 'fill) (not (zero? (ptr-ref flag _uint8)))))
+      (sk_canvas_draw_rect canvas r paint)
+      (sk_canvas_draw_path canvas p paint)))
 
 ;; ------------------------------------------------------------------------
 ;; Path construction (device space)
@@ -847,15 +901,16 @@
     (when paint
       (define p (cr-path c))
       (sk_path_set_filltype p (fill-rule->sk (gstate-fill-rule (cr-gs c))))
-      (sk_canvas_draw_path canvas p paint)
+      (draw-device-path! c canvas p paint 'fill)
       (when (recording-target? c)
         (define r (make-sk_rect 0.0 0.0 0.0 0.0))
         (sk_path_compute_tight_bounds p r)
         (note-ink! c (sk_rect-left r) (sk_rect-top r) (sk_rect-right r) (sk_rect-bottom r))))))
 
-(define (configure-stroke! paint g)
+;; `k`: the pen's scale (see m-uniform-scale), 1.0 when stroking in user space
+(define (configure-stroke! paint g [k 1.0])
   (sk_paint_set_style paint SK_PAINT_STROKE)
-  (sk_paint_set_stroke_width paint (fl (gstate-line-width g)))
+  (sk_paint_set_stroke_width paint (fl* k (fl (gstate-line-width g))))
   (sk_paint_set_stroke_cap paint (gstate-cap g))
   (sk_paint_set_stroke_join paint (gstate-join g))
   (sk_paint_set_stroke_miter paint (fl (gstate-miter g)))
@@ -863,8 +918,8 @@
   (when dash
     (define v (if (odd? (vector-length dash)) (vector-append dash dash) dash))
     (define arr (malloc (* 4 (vector-length v)) 'atomic-interior))
-    (for ([d (in-vector v)] [i (in-naturals)]) (ptr-set! arr _float i (fl d)))
-    (define pe (sk_path_effect_create_dash arr (vector-length v) (fl (gstate-dash-offset g))))
+    (for ([d (in-vector v)] [i (in-naturals)]) (ptr-set! arr _float i (fl* k (fl d))))
+    (define pe (sk_path_effect_create_dash arr (vector-length v) (fl* k (fl (gstate-dash-offset g)))))
     (when pe
       (sk_paint_set_path_effect paint pe)
       (sk_path_effect_unref pe))))
@@ -892,15 +947,22 @@
   (define ctm (gstate-ctm g))
   (define inv (m-invert ctm))
   (when (and canvas inv (positive? (gstate-line-width g)))
-    (define paint (setup-paint! c ctm))
+    (define k (m-uniform-scale ctm))
+    (define paint (setup-paint! c (if k identity-m ctm)))
     (when paint
-      (configure-stroke! paint g)
-      (define user (path-in-space c inv))
-      (sk_canvas_save canvas)
-      (set-canvas-matrix! canvas ctm)
-      (sk_canvas_draw_path canvas user paint)
-      (sk_canvas_restore canvas)
-      (sk_path_delete user)
+      (cond
+        [k
+         ;; no rotation or shear: stroke the device path with the pen scaled by k
+         (configure-stroke! paint g k)
+         (draw-device-path! c canvas (cr-path c) paint (and (not (gstate-dash g)) 'stroke))]
+        [else
+         (configure-stroke! paint g)
+         (define user (path-in-space c inv))
+         (sk_canvas_save canvas)
+         (set-canvas-matrix! c canvas ctm)
+         (sk_canvas_draw_path canvas user paint)
+         (sk_canvas_restore canvas)
+         (sk_path_delete user)])
       (when (recording-target? c)
         (define out (stroke-outline c))
         (when out
@@ -976,14 +1038,19 @@
               (let* ([paint (cr-paint c)]
                      [img (surface-image s (need-image-copy? c s))]
                      [w (fl (surface-width s))]
-                     [h (fl (surface-height s))])
+                     [h (fl (surface-height s))]
+                     [dst (cr-scratch-rect c)])
                 (sk_paint_reset paint)
                 (sk_paint_set_antialias paint (not (= (gstate-antialias g) CAIRO_ANTIALIAS_NONE)))
                 (sk_paint_set_blendmode paint (op->blend (gstate-op g)))
-                (sk_paint_set_color paint (argb alpha 0.0 0.0 0.0))
+                (sk_paint_set_color paint (if (fl= alpha 1.0) #xFF000000 (argb alpha 0.0 0.0 0.0)))
                 (define-values (l t) (m-apply D 0.0 0.0))
                 (define-values (r b) (m-apply D w h))
-                (sk_canvas_draw_image_rect canvas img #f (make-sk_rect l t r b)
+                (set-sk_rect-left! dst l)
+                (set-sk_rect-top! dst t)
+                (set-sk_rect-right! dst r)
+                (set-sk_rect-bottom! dst b)
+                (sk_canvas_draw_image_rect canvas img #f dst
                                            (filter->sampling (pattern-filter src)) paint)
                 (sk_image_unref img)
                 (when (recording-target? c) (note-ink! c l t r b))
@@ -1034,13 +1101,32 @@
 (define (call-with-user-canvas c proc)
   (define canvas (sync-canvas! c))
   (define ctm (cr-ctm c))
-  (when (and canvas (m-invert ctm))
+  (when (and canvas (m-invertible? ctm))
     (define paint (setup-paint! c ctm))
     (when paint
       (sk_canvas_save canvas)
-      (set-canvas-matrix! canvas ctm)
+      (set-canvas-matrix! c canvas ctm)
       (proc canvas paint)
       (sk_canvas_restore canvas))))
+
+;; Like call-with-user-canvas, but `proc` also receives the offset (dx, dy) to add to user
+;; coordinates: when the CTM is a translation, the canvas matrix is left alone (identity)
+;; and (dx, dy) is the translation, which draws the same pixels with fewer Skia calls.
+(define (call-with-user-canvas/offset c proc)
+  (define ctm (cr-ctm c))
+  (cond
+    [(m-translation? ctm)
+     (define canvas (sync-canvas! c))
+     (when canvas
+       (define paint (setup-paint! c identity-m))
+       (when paint
+         (proc canvas paint (m-x0 ctm) (m-y0 ctm))))]
+    [else
+     (call-with-user-canvas c (lambda (canvas paint) (proc canvas paint 0.0 0.0)))]))
+
+(define (m-invertible? m)
+  (define d (m-det m))
+  (not (or (fl= d 0.0) (nan? d))))
 
 ;; ------------------------------------------------------------------------
 ;; Public API: contexts
@@ -1053,7 +1139,10 @@
   (surface-reference! s)
   (define paint (sk_paint_new))
   (cr (make-handle 'cairo_t) s '() (new-gstate) '()
-      (sk_path_new) #f 0.0 0.0 0.0 0.0 'none paint #f))
+      (sk_path_new) #f 0.0 0.0 0.0 0.0 'none paint #f
+      (make-sk_rect 0.0 0.0 0.0 0.0)
+      (malloc 8 'atomic-interior)
+      (m->sk44 identity-m)))
 
 (define (cairo_destroy* c)
   (unless (cr-dead? c)
@@ -1916,7 +2005,7 @@
            font-options? font-options-antialias font-options-hint-metrics font-options-hint-style
            new-font-options
            m-invert m-apply m-mul m-bbox identity-m
-           call-with-user-canvas
+           call-with-user-canvas call-with-user-canvas/offset
            append-user-sk-path!
            recording-target? note-ink!
            make-image-surface surface-release! decode-image-bytes

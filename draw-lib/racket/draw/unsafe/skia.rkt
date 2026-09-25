@@ -249,6 +249,7 @@
   [sk_path_get_bounds (_fun _pointer _sk_rect-pointer -> _void)]
   [sk_path_compute_tight_bounds (_fun _pointer _sk_rect-pointer -> _void)]
   [sk_path_contains (_fun _pointer _float _float -> _stdbool)]
+  [sk_path_is_rect (_fun _pointer _sk_rect-pointer/null _pointer _pointer -> _stdbool)]
   [sk_path_count_points (_fun _pointer -> _int)]
   [sk_path_create_rawiter (_fun _pointer -> _pointer)]
   [sk_path_rawiter_next (_fun _pointer _pointer -> _int)]
@@ -274,6 +275,7 @@
   [sk_pixmap_destructor (_fun _pointer -> _void)]
   [sk_image_new_raster (_fun _pointer _pointer _pointer -> _pointer)]
   [sk_image_new_raster_copy (_fun _sk_imageinfo-pointer _pointer _size -> _pointer)]
+  [sk_image_ref (_fun _pointer -> _void)]
   [sk_image_unref (_fun _pointer -> _void)]
 
   ;; pictures
@@ -346,6 +348,7 @@
   [sk_textblob_builder_new (_fun -> _pointer)]
   [sk_textblob_builder_delete (_fun _pointer -> _void)]
   [sk_textblob_builder_alloc_run_pos (_fun _pointer _pointer _int _sk_rect-pointer/null _sk_runbuffer-pointer -> _void)]
+  [sk_textblob_builder_alloc_run_pos_h (_fun _pointer _pointer _int _float _sk_rect-pointer/null _sk_runbuffer-pointer -> _void)]
   [sk_textblob_builder_make (_fun _pointer -> _pointer)]
   [sk_textblob_unref (_fun _pointer -> _void)])
 
