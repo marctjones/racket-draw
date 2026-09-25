@@ -33,6 +33,7 @@
          read-surface-argb
          release-render-target
          draw-gpu-bitmap!
+         copy-gpu-bitmap-rects!
          draw-raster-pixels!
          clear-canvas!
          fill-canvas-rect!)
@@ -133,6 +134,22 @@
   (define sk (send bm get-sk-surface))
   (when sk
     (sk_surface_draw sk canvas (exact->inexact x) (exact->inexact y) #f)))
+
+;; Copies rectangles of a gpu-bitmap's pixels to the same place in `canvas` (device pixels,
+;; SRC, nearest: exact copies). rects: list of #(l t r b) integers.
+(define (copy-gpu-bitmap-rects! canvas bm rects)
+  (define sk (send bm get-sk-surface))
+  (when sk
+    (define img (sk_surface_new_image_snapshot sk))
+    (define p (sk_paint_new))
+    (sk_paint_set_blendmode p SK_BLEND_SRC)
+    (define nearest (make-sk_sampling_options 0 #f 0.0 0.0 SK_FILTER_NEAREST 0))
+    (for ([r (in-list rects)])
+      (define rect (make-sk_rect (exact->inexact (vector-ref r 0)) (exact->inexact (vector-ref r 1))
+                                 (exact->inexact (vector-ref r 2)) (exact->inexact (vector-ref r 3))))
+      (sk_canvas_draw_image_rect canvas img rect rect nearest p))
+    (sk_paint_delete p)
+    (sk_image_unref img)))
 
 ;; Draws premultiplied BGRA pixels in CPU memory (copied) at device position x, y.
 (define (draw-raster-pixels! canvas data pw ph stride x y)

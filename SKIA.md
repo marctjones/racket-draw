@@ -131,13 +131,16 @@ bitmap a program creates stays a CPU raster, and so does everything that reads p
   any alternate bitmap, through `call-with-alt-bitmap`), at the cost of a readback;
   `gpu-readback-stats` counts them (number, total ms, bytes). `cairo_image_surface_get_data*`
   returns `#f` for a GPU surface, `cairo_image_surface_get_data` a read-back copy.
-* `call-with-gpu-bitmap-clip` limits drawing to a device rectangle for repainting part of a
-  retained GPU frame: Ganesh drops a clip that contains a draw's bounds, and its analytic
-  anti-aliasing of rounded-rectangle corners touches a pixel just outside those bounds, which
-  would be painted again on every partial repaint. The rectangle is installed as a clip Ganesh
-  cannot prove redundant (a second contour outside the surface), so it always applies it.
-  (A `saveLayer` bounded to the rectangle also stops it, but draws translated into the layer,
-  and the anti-aliasing of curves then differs slightly from a full repaint.)
+* `call-with-gpu-bitmap-clip` is for repainting part of a retained GPU frame: Ganesh drops a
+  clip that contains a draw's bounds, and its analytic anti-aliasing of rounded-rectangle
+  corners touches a pixel just outside those bounds, which would be painted again on every
+  partial repaint (and drift toward the fill color). So the ring of 2 pixels around the
+  rectangle is copied on the GPU before the repaint and copied back after it (SRC, nearest,
+  integer offsets: exact). Measured alternatives: a clip Ganesh cannot prove redundant (a
+  second contour outside the surface) also works, but Ganesh applies it with a stencil
+  buffer attached to the frame; an anti-aliased such clip, or a `saveLayer` bounded to the
+  rectangle, changes the rasterization inside the rectangle, so a partial repaint no longer
+  equals a full one.
 * The GPU entry points of libSkiaSharp are looked up optionally (`skia.rkt`): without them
   `gpu-supported?` is `#f` and platforms stay on the CPU.
 * One context has one user at a time: Racket CS runs a place's threads on one OS thread, so
