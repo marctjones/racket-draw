@@ -270,7 +270,8 @@
                  [quartz? #:mutable]
                  [cg #:mutable]
                  [props #:mutable]        ; hash for rarely used state
-                 [shared-image #:auto #:mutable]) ; image: #f or an sk_image sharing `pixels`
+                 [shared-image #:auto #:mutable] ; image: #f or an sk_image sharing `pixels`
+                 [scaled-state #:auto #:mutable]) ; image: #f or a hash (see "Reused scaled images")
   #:auto-value #f
   #:property prop:cpointer 0)
 
@@ -1091,60 +1092,64 @@
 ;; so pixels written directly are noticed without relying on cairo_surface_mark_dirty. A
 ;; source that changed between two draws is not cached again.
 
-(struct scaled (key src copy nbytes image pixels [stamp #:mutable]))
+;; The per-source state lives in the source surface (`surface-scaled-state`: key -> entry,
+;; 'once or 'volatile), so no global table keeps a surface (and its pixels) alive; the
+;; global table only lists entries, for the size limits.
+(struct scaled (state key copy nbytes image pixels [stamp #:mutable]))
 
 (define memcmp (get-ffi-obj 'memcmp #f (_fun _pointer _pointer _size -> _int) (lambda () #f)))
 
-(define scaled-cache (make-hash))         ; key -> scaled
-(define scaled-seen (make-hash))          ; key -> 'once or 'volatile
-(define scaled-sources (make-weak-hasheq)) ; surfaces that may appear in the tables
+(define scaled-entries (make-hasheq))     ; scaled -> #t
 (define scaled-bytes 0)
 (define scaled-clock 0)
 (define SCALED-MAX-BYTES (* 32 1024 1024))
 (define SCALED-MAX-ENTRIES 128)
-(define SCALED-MAX-SEEN 1024)
+(define SCALED-MAX-KEYS-PER-SOURCE 64)
 (define SCALED-MAX-SOURCE-BYTES (* 4 1024 1024))
 (define SCALED-MAX-DEST-PIXELS (* 1024 1024))
 
 ;; the entry to composite 1:1 for drawing image surface `s` with D (axis-aligned, positive
 ;; scales; pattern space -> device), or #f to draw directly
 (define (scaled-image-for s D filter sampling aa?)
-  (start-atomic)
-  (begin0
-    (scaled-image-for* s D filter sampling aa?)
-    (end-atomic)))
+  (and memcmp
+       (memv (surface-format s) (list CAIRO_FORMAT_ARGB32 CAIRO_FORMAT_RGB24))
+       (begin
+         (start-atomic)
+         (begin0
+           (scaled-image-for* s D filter sampling aa?)
+           (end-atomic)))))
 
 (define (scaled-image-for* s D filter sampling aa?)
   (define x0 (m-x0 D))
   (define y0 (m-y0 D))
-  (define key (vector s (m-xx D) (m-yy D) (fl- x0 (flfloor x0)) (fl- y0 (flfloor y0)) filter aa?))
-  (define e (hash-ref scaled-cache key #f))
+  (define key (vector (m-xx D) (m-yy D) (fl- x0 (flfloor x0)) (fl- y0 (flfloor y0)) filter aa?))
+  (define st (or (surface-scaled-state s)
+                 (let ([st (make-hash)])
+                   (set-surface-scaled-state! s st)
+                   st)))
+  (define v (hash-ref st key #f))
   (cond
-    [(not memcmp) #f]
-    [(not (memv (surface-format s) (list CAIRO_FORMAT_ARGB32 CAIRO_FORMAT_RGB24))) #f]
-    [e
+    [(scaled? v)
      (cond
-       [(zero? (memcmp (scaled-copy e) (surface-pixels s) (* (surface-stride s) (surface-height s))))
+       [(zero? (memcmp (scaled-copy v) (surface-pixels s) (* (surface-stride s) (surface-height s))))
         (set! scaled-clock (add1 scaled-clock))
-        (set-scaled-stamp! e scaled-clock)
-        e]
+        (set-scaled-stamp! v scaled-clock)
+        v]
        [else
-        (scaled-drop! e)
-        (hash-set! scaled-seen key 'volatile)
+        (scaled-drop! v)
+        (hash-set! st key 'volatile)
         #f])]
+    [(eq? v 'once) (make-scaled! st key s D sampling aa?)]
+    [(eq? v 'volatile) #f]
     [else
-     (case (hash-ref scaled-seen key #f)
-       [(once) (make-scaled! key s D sampling aa?)]
-       [(volatile) #f]
-       [else
-        (when ((hash-count scaled-seen) . >= . SCALED-MAX-SEEN) (hash-clear! scaled-seen))
-        (hash-set! scaled-seen key 'once)
-        (hash-set! scaled-sources s #t)
-        #f])]))
+     (when ((hash-count st) . >= . SCALED-MAX-KEYS-PER-SOURCE)
+       (scaled-forget-surface!* s))
+     (hash-set! (surface-scaled-state s) key 'once)
+     #f]))
 
-(define (make-scaled! key s D sampling aa?)
-  (define fx (vector-ref key 3))
-  (define fy (vector-ref key 4))
+(define (make-scaled! st key s D sampling aa?)
+  (define fx (vector-ref key 2))
+  (define fy (vector-ref key 3))
   (define r (fl+ fx (fl* (m-xx D) (fl (surface-width s)))))
   (define b (fl+ fy (fl* (m-yy D) (fl (surface-height s)))))
   (define tw (fl->exact-integer (flceiling r)))
@@ -1176,21 +1181,24 @@
             (define copy (malloc (max 4 n) 'raw))
             (memcpy copy (surface-pixels s) n)
             (set! scaled-clock (add1 scaled-clock))
-            (define e (scaled key s copy (+ n size) timg px scaled-clock))
-            (hash-set! scaled-cache key e)
-            (hash-set! scaled-sources s #t)
+            (define e (scaled st key copy (+ n size) timg px scaled-clock))
+            (hash-set! st key e)
+            (hash-set! scaled-entries e #t)
             (set! scaled-bytes (+ scaled-bytes (scaled-nbytes e)))
             (let loop ()
-              (when (and ((hash-count scaled-cache) . > . 1)
+              (when (and ((hash-count scaled-entries) . > . 1)
                          (or (scaled-bytes . > . SCALED-MAX-BYTES)
-                             ((hash-count scaled-cache) . > . SCALED-MAX-ENTRIES)))
-                (scaled-drop! (for/fold ([old #f]) ([v (in-hash-values scaled-cache)])
-                                (if (or (not old) (< (scaled-stamp v) (scaled-stamp old))) v old)))
+                             ((hash-count scaled-entries) . > . SCALED-MAX-ENTRIES)))
+                (define old (for/fold ([old #f]) ([v (in-hash-keys scaled-entries)])
+                              (if (or (not old) (< (scaled-stamp v) (scaled-stamp old))) v old)))
+                (hash-remove! (scaled-state old) (scaled-key old))
+                (scaled-drop! old)
                 (loop)))
             e]))))
 
+;; frees an entry's memory (the caller updates the source's state)
 (define (scaled-drop! e)
-  (hash-remove! scaled-cache (scaled-key e))
+  (hash-remove! scaled-entries e)
   (set! scaled-bytes (- scaled-bytes (scaled-nbytes e)))
   (sk_image_unref (scaled-image e))
   (free (scaled-pixels e))
@@ -1198,23 +1206,15 @@
 
 ;; a surface's memory is about to go away
 (define (scaled-forget-surface! s)
-  (when (hash-ref scaled-sources s #f)
+  (when (surface-scaled-state s)
     (start-atomic)
-    (hash-remove! scaled-sources s)
     (scaled-forget-surface!* s)
     (end-atomic)))
 
 (define (scaled-forget-surface!* s)
-  (unless (zero? (hash-count scaled-cache))
-    (for ([e (in-list (for/list ([e (in-hash-values scaled-cache)]
-                                 #:when (eq? (scaled-src e) s))
-                        e))])
-      (scaled-drop! e)))
-  (unless (zero? (hash-count scaled-seen))
-    (for ([k (in-list (for/list ([k (in-hash-keys scaled-seen)]
-                                 #:when (eq? (vector-ref k 0) s))
-                        k))])
-      (hash-remove! scaled-seen k))))
+  (for ([v (in-list (hash-values (surface-scaled-state s)))])
+    (when (scaled? v) (scaled-drop! v)))
+  (set-surface-scaled-state! s #f))
 
 (define (do-paint c alpha #:mask [mask #f] #:mask-ctm [mask-ctm #f])
   (define canvas (sync-canvas! c))
