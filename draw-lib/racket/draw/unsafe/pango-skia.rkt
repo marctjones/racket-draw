@@ -232,18 +232,31 @@
                       (if (< (score c) (score b)) c b))])
          (make-tfrec (vector-ref best 4) (vector-ref best 3) weight style))))
 
+;; fontconfig's generic families: on Unix, what fontconfig substitutes for them is the
+;; answer (as with Pango), in one match instead of walking the alias lists (each miss is a
+;; fontconfig match, ~0.5-1 ms: resolving the symbolic families took 20+ ms on Linux)
+(define unix-generic '("serif" "sans" "sans-serif" "monospace" "mono" "cursive" "fantasy" "system-ui"))
 (define (lookup-name name weight style)
-  (or (lookup-system name weight style)
-      (lookup-file name weight style)))
+  (if (and (eq? (system-type) 'unix)
+           (member (string-downcase name) unix-generic))
+      (lookup-substitute name weight style)
+      (or (lookup-system name weight style)
+          (lookup-file name weight style))))
 
-(define sans-list '("Helvetica" "Arial" "Helvetica Neue" "DejaVu Sans" "Liberation Sans"
-                    "Noto Sans" "Roboto" "Inter"))
-(define serif-list '("Times" "Times New Roman" "DejaVu Serif" "Liberation Serif"
-                     "Noto Serif" "Georgia"))
-(define mono-list '("Menlo" "SF Mono" "Monaco" "Courier New" "Courier" "DejaVu Sans Mono"
-                    "Liberation Mono" "Noto Sans Mono"))
+;; On Unix, fontconfig knows the platform's choices for these (its own alias rules, as Pango
+;; uses them): one generic lookup instead of a fontconfig match per name in the list
+(define unix-fonts? (eq? (system-type) 'unix))
+(define sans-list (if unix-fonts? '("sans-serif")
+                      '("Helvetica" "Arial" "Helvetica Neue" "DejaVu Sans" "Liberation Sans"
+                        "Noto Sans" "Roboto" "Inter")))
+(define serif-list (if unix-fonts? '("serif")
+                       '("Times" "Times New Roman" "DejaVu Serif" "Liberation Serif"
+                         "Noto Serif" "Georgia")))
+(define mono-list (if unix-fonts? '("monospace")
+                      '("Menlo" "SF Mono" "Monaco" "Courier New" "Courier" "DejaVu Sans Mono"
+                        "Liberation Mono" "Noto Sans Mono")))
 
-(define script-fallback (if (eq? (system-type) 'unix) sans-list serif-list))
+(define script-fallback (if (eq? (system-type) 'unix) '("sans-serif") serif-list))
 
 (define aliases
   (hash "sans" sans-list "sans-serif" sans-list "swiss" sans-list "helvetica" sans-list
