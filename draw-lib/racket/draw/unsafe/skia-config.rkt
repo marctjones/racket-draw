@@ -11,7 +11,8 @@
 ;; tree, then the system search path (on Android, the app's linker namespace).
 (provide skia-lib-path
          skia-font-directories
-         draw-backend)
+         draw-backend
+         shim-opt)
 
 ;; #f or a path string naming libSkiaSharp
 (define skia-lib-path (make-parameter #f))
@@ -37,3 +38,8 @@
              'skia]
             [else 'native])))
   chosen)
+
+;; Shim optimizations that can be switched off for A/B measurements: (shim-opt "RECT_FAST")
+;; is #t unless the environment variable PLT_SKIA_RECT_FAST is "0". Read once per name.
+(define (shim-opt name)
+  (not (equal? (getenv (string-append "PLT_SKIA_" name)) "0")))

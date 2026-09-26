@@ -26,6 +26,7 @@
          racket/flonum
          racket/math
          "skia.rkt"
+         "skia-config.rkt"
          "../private/utils.rkt")
 
 (provide _cairo_t
@@ -661,7 +662,7 @@
             [groups #:mutable]       ; list of (cons saved-target saves-depth)
             [gs #:mutable]
             [saves #:mutable]
-            path                     ; device-space sk_path
+            sk-path                  ; device-space sk_path (use `cr-path`: it materializes a pending rectangle)
             [has-cp? #:mutable]
             [cp-x #:mutable] [cp-y #:mutable]       ; device space
             [move-x #:mutable] [move-y #:mutable]   ; device space
@@ -674,7 +675,15 @@
             scratch-flag             ; 1 byte (a C bool)
             scratch-m44              ; sk_matrix44, affine entries rewritten before each use
             [scratch-builder #:mutable] ; #f or an sk_textblob_builder (for the Pango shim)
-            scratch-runbuffer)       ; sk_runbuffer
+            scratch-runbuffer        ; sk_runbuffer
+            ;; a rectangle from cairo_rectangle on an empty path, kept out of the sk_path until
+            ;; something other than fill/stroke needs it: #(x0 y0 dw dh) in device space
+            [pend? #:mutable]
+            pend
+            ;; a second paint for solid fills and text whose state is remembered between
+            ;; uses (see `fill-paint-for`), and one for solid strokes (`stroke-paint-for`)
+            [fill-paint #:mutable] [paint-mode #:mutable] [paint-color #:mutable]
+            [stroke-paint #:mutable] stroke-key)
   #:property prop:cpointer 0)
 
 (define (new-gstate)
@@ -931,6 +940,78 @@
                (sk_paint_set_color paint (argb alpha 0.0 0.0 0.0))
                paint))])]))
 
+;; A paint for a solid source (fills and text) that keeps its antialias/blend state between
+;; uses, so that a fill costs at most one Skia call for the paint (its color) instead of four.
+;; Returns #f when the source is not solid or the cache is off. Nothing else touches this
+;; paint but `set-paint-color!`, which the Pango shim uses for a layout's foreground.
+(define (fill-paint-for c alpha)
+  (and paint-cache?
+       (let* ([g (cr-gs c)]
+              [src (gstate-source g)])
+         (and (eq? (pattern-kind src) 'solid)
+              (let* ([p (or (cr-fill-paint c)
+                            (let ([n (sk_paint_new)]) (set-cr-fill-paint! c n) n))]
+                     [aa? (not (= (gstate-antialias g) CAIRO_ANTIALIAS_NONE))]
+                     [blend (op->blend (gstate-op g))]
+                     [mode (+ (if aa? 1 0) (* 2 blend))]
+                     [col (pattern-color src)]
+                     [color (argb (* alpha (vector-ref col 3))
+                                  (vector-ref col 0) (vector-ref col 1) (vector-ref col 2))])
+                (unless (eqv? mode (cr-paint-mode c))
+                  (sk_paint_reset p)
+                  (sk_paint_set_antialias p aa?)
+                  (sk_paint_set_blendmode p blend)
+                  (set-cr-paint-mode! c mode)
+                  (set-cr-paint-color! c #f))
+                (unless (eqv? color (cr-paint-color c))
+                  (sk_paint_set_color p color)
+                  (set-cr-paint-color! c color))
+                p)))))
+
+(define (set-paint-color! c paint color)
+  (cond
+    [(eq? paint (cr-fill-paint c))
+     (unless (eqv? color (cr-paint-color c))
+       (sk_paint_set_color paint color)
+       (set-cr-paint-color! c color))]
+    [else (sk_paint_set_color paint color)]))
+
+;; The same for solid, undashed strokes (state in `stroke-key`: mode, color, width, cap,
+;; join, miter); #f when not applicable.
+(define (stroke-paint-for c g k)
+  (and paint-cache?
+       (not (gstate-dash g))
+       (let ([src (gstate-source g)])
+         (and (eq? (pattern-kind src) 'solid)
+              (let* ([p (or (cr-stroke-paint c)
+                            (let ([n (sk_paint_new)]) (set-cr-stroke-paint! c n) n))]
+                     [key (cr-stroke-key c)]
+                     [aa? (not (= (gstate-antialias g) CAIRO_ANTIALIAS_NONE))]
+                     [blend (op->blend (gstate-op g))]
+                     [mode (fl (+ (if aa? 1 0) (* 2 blend)))]
+                     [col (pattern-color src)]
+                     [color (fl (argb (vector-ref col 3)
+                                      (vector-ref col 0) (vector-ref col 1) (vector-ref col 2)))]
+                     [w (fl* k (fl (gstate-line-width g)))]
+                     [cap (fl (gstate-cap g))]
+                     [join (fl (gstate-join g))]
+                     [miter (fl (gstate-miter g))])
+                (unless (and (fl= mode (flvector-ref key 0)) (fl= color (flvector-ref key 1))
+                             (fl= w (flvector-ref key 2)) (fl= cap (flvector-ref key 3))
+                             (fl= join (flvector-ref key 4)) (fl= miter (flvector-ref key 5)))
+                  (sk_paint_reset p)
+                  (sk_paint_set_antialias p aa?)
+                  (sk_paint_set_blendmode p blend)
+                  (sk_paint_set_color p (fl->exact-integer color))
+                  (sk_paint_set_style p SK_PAINT_STROKE)
+                  (sk_paint_set_stroke_width p w)
+                  (sk_paint_set_stroke_cap p (gstate-cap g))
+                  (sk_paint_set_stroke_join p (gstate-join g))
+                  (sk_paint_set_stroke_miter p miter)
+                  (flvector-set! key 0 mode) (flvector-set! key 1 color) (flvector-set! key 2 w)
+                  (flvector-set! key 3 cap) (flvector-set! key 4 join) (flvector-set! key 5 miter))
+                p)))))
+
 (define (set-canvas-matrix! c canvas m)
   (define s (cr-scratch-m44 c))
   (set-sk_matrix44-m00! s (m-xx m))
@@ -971,8 +1052,48 @@
 ;; ------------------------------------------------------------------------
 ;; Path construction (device space)
 
+(define rect-fast? (shim-opt "RECT_FAST"))
+(define paint-cache? (shim-opt "PAINT_CACHE"))
+
+(define (cr-path c)
+  (when (cr-pend? c) (materialize-rect! c))
+  (cr-sk-path c))
+
+;; puts the pending rectangle into the sk_path, as cairo_rectangle's move_to, three
+;; line_to's and close_path would have (the current point etc. are already those of the
+;; closed rectangle)
+(define (materialize-rect! c)
+  (define v (cr-pend c))
+  (define p (cr-sk-path c))
+  (define x0 (flvector-ref v 0))
+  (define y0 (flvector-ref v 1))
+  (define x1 (fl+ x0 (flvector-ref v 2)))
+  (define y1 (fl+ y0 (flvector-ref v 3)))
+  (set-cr-pend?! c #f)
+  (sk_path_move_to p x0 y0)
+  (sk_path_line_to p x1 y0)
+  (sk_path_line_to p x1 y1)
+  (sk_path_line_to p x0 y1)
+  (sk_path_close p))
+
+;; the pending rectangle as the scratch sk_rect
+(define (pending-sk-rect c)
+  (define v (cr-pend c))
+  (define x0 (flvector-ref v 0))
+  (define y0 (flvector-ref v 1))
+  (define x1 (fl+ x0 (flvector-ref v 2)))
+  (define y1 (fl+ y0 (flvector-ref v 3)))
+  (define r (cr-scratch-rect c))
+  (set-sk_rect-left! r (flmin x0 x1))
+  (set-sk_rect-right! r (flmax x0 x1))
+  (set-sk_rect-top! r (flmin y0 y1))
+  (set-sk_rect-bottom! r (flmax y0 y1))
+  r)
+
 (define (reset-path! c)
-  (sk_path_rewind (cr-path c))
+  (cond
+    [(cr-pend? c) (set-cr-pend?! c #f)]     ; nothing in the sk_path yet
+    [(not (eq? (cr-last-op c) 'none)) (sk_path_rewind (cr-sk-path c))])
   (set-cr-has-cp?! c #f)
   (set-cr-last-op! c 'none))
 
@@ -1066,8 +1187,18 @@
 (define (do-fill c)
   (define canvas (sync-canvas! c))
   (when canvas
-    (define paint (setup-paint! c identity-m))
+    (define paint (or (fill-paint-for c 1.0) (setup-paint! c identity-m)))
     (when paint
+      (if (cr-pend? c)
+          (let ([r (pending-sk-rect c)])
+            (sk_canvas_draw_rect canvas r paint)
+            (when (recording-target? c)
+              (note-ink! c (sk_rect-left r) (sk_rect-top r) (sk_rect-right r) (sk_rect-bottom r))))
+          (do-fill-path c canvas paint)))))
+
+(define (do-fill-path c canvas paint)
+  (let ()
+    (let ()
       (define p (cr-path c))
       (sk_path_set_filltype p (fill-rule->sk (gstate-fill-rule (cr-gs c))))
       (draw-device-path! c canvas p paint 'fill)
@@ -1117,13 +1248,17 @@
   (define inv (m-invert ctm))
   (when (and canvas inv (positive? (gstate-line-width g)))
     (define k (m-uniform-scale ctm))
-    (define paint (setup-paint! c (if k identity-m ctm)))
+    (define paint (or (and k (stroke-paint-for c g k))
+                      (let ([p (setup-paint! c (if k identity-m ctm))])
+                        (when (and p k) (configure-stroke! p g k))
+                        p)))
     (when paint
       (cond
         [k
          ;; no rotation or shear: stroke the device path with the pen scaled by k
-         (configure-stroke! paint g k)
-         (draw-device-path! c canvas (cr-path c) paint (and (not (gstate-dash g)) 'stroke))]
+         (if (and (cr-pend? c) (not (gstate-dash g)))
+             (sk_canvas_draw_rect canvas (pending-sk-rect c) paint)
+             (draw-device-path! c canvas (cr-path c) paint (and (not (gstate-dash g)) 'stroke)))]
         [else
          (configure-stroke! paint g)
          (define user (path-in-space c inv))
@@ -1471,7 +1606,7 @@
   (define canvas (sync-canvas! c))
   (define ctm (cr-ctm c))
   (when (and canvas (m-invertible? ctm))
-    (define paint (setup-paint! c ctm))
+    (define paint (or (fill-paint-for c 1.0) (setup-paint! c ctm)))
     (when paint
       (sk_canvas_save canvas)
       (set-canvas-matrix! c canvas ctm)
@@ -1487,7 +1622,7 @@
     [(m-translation? ctm)
      (define canvas (sync-canvas! c))
      (when canvas
-       (define paint (setup-paint! c identity-m))
+       (define paint (or (fill-paint-for c 1.0) (setup-paint! c identity-m)))
        (when paint
          (proc canvas paint (m-x0 ctm) (m-y0 ctm))))]
     [else
@@ -1513,7 +1648,8 @@
       (malloc 8 'atomic-interior)
       (m->sk44 identity-m)
       #f
-      (make-sk_runbuffer #f #f #f #f)))
+      (make-sk_runbuffer #f #f #f #f)
+      #f (make-flvector 4 0.0) #f #f #f #f (make-flvector 6 -1.0)))
 
 ;; a text blob builder owned by the context (sk_textblob_builder_make leaves it empty)
 (define (cr-text-builder c)
@@ -1542,8 +1678,10 @@
       (sk_canvas_restore_to_count (surface-canvas s) (surface-base-count s))
       (set-surface-applied-clip! s '()))
     (surface-release! s)
-    (sk_path_delete (cr-path c))
+    (sk_path_delete (cr-sk-path c))
     (sk_paint_delete (cr-paint c))
+    (when (cr-fill-paint c) (sk_paint_delete (cr-fill-paint c)))
+    (when (cr-stroke-paint c) (sk_paint_delete (cr-stroke-paint c)))
     (when (cr-scratch-builder c)
       (sk_textblob_builder_delete (cr-scratch-builder c))
       (set-cr-scratch-builder! c #f))))
@@ -1698,6 +1836,26 @@
 
 (define/pp (cairo_rectangle c x y w h)
   (let ([x (fl x)] [y (fl y)] [w (fl w)] [h (fl h)])
+    (define ctm (cr-ctm c))
+    (define-values (dw dh) (m-apply-dist ctm w h))
+    (cond
+      [(and rect-fast?
+            (eq? (cr-last-op c) 'none)
+            (fl= (m-yx ctm) 0.0) (fl= (m-xy ctm) 0.0)
+            (fl> (flabs dw) 0.0) (fl> (flabs dh) 0.0)
+            (fl< (flabs dw) 1e15) (fl< (flabs dh) 1e15))
+       ;; an axis-aligned rectangle on an empty path: kept as it is until the path is needed
+       (define-values (x0 y0) (m-apply ctm x y))
+       (define v (cr-pend c))
+       (flvector-set! v 0 x0) (flvector-set! v 1 y0)
+       (flvector-set! v 2 dw) (flvector-set! v 3 dh)
+       (set-cr-pend?! c #t)
+       (dev-move-to! c x0 y0)
+       (set-cr-last-op! c 'close)]
+      [else (cairo_rectangle/path c x y w h)])))
+
+(define (cairo_rectangle/path c x y w h)
+  (let ()
     (cairo_move_to c x y)
     (cairo_rel_line_to c w 0.0)
     (cairo_rel_line_to c 0.0 h)
@@ -2420,7 +2578,7 @@
            new-font-options
            m-invert m-apply m-mul m-bbox identity-m
            call-with-user-canvas call-with-user-canvas/offset
-           cr-text-builder cr-scratch-runbuffer
+           cr-text-builder cr-scratch-runbuffer set-paint-color!
            append-user-sk-path!
            recording-target? note-ink!
            make-image-surface surface-release! decode-image-bytes

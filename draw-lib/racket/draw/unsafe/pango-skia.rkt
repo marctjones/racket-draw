@@ -145,6 +145,20 @@
 
 ;; A resolved face: an sk_typeface plus synthesized style
 (struct tfrec (tf family weight italic? synth-italic? synth-bold?))
+;; The Skia calls that map characters to glyphs and glyphs to advances are made once per
+;; typeface/font: results are remembered (PLT_SKIA_GLYPH_CACHE=0 turns this off).
+(define glyph-cache? (shim-opt "GLYPH_CACHE"))
+(define layout-cache? (shim-opt "LAYOUT_CACHE"))
+(define tf-glyphs (make-weak-hasheq))     ; typeface pointer -> (hasheqv char -> glyph)
+(define (typeface-glyph tf ch)
+  (if glyph-cache?
+      (let ([h (or (hash-ref tf-glyphs tf #f)
+                   (let ([n (make-hasheqv)]) (hash-set! tf-glyphs tf n) n))])
+        (or (hash-ref h ch #f)
+            (let ([g (sk_typeface_unichar_to_glyph tf ch)])
+              (hash-set! h ch g)
+              g)))
+      (sk_typeface_unichar_to_glyph tf ch)))
 
 ;; bundled/extra fonts: lowercase family -> list of (vector path weight italic?)
 (define file-families #f)
@@ -366,8 +380,23 @@
 (define (device-round-extent v scale hinted?)
   (if (and unix? hinted?) (/ (ceiling (- (* v scale) 1e-9)) scale) v))
 
+(define font-advances (make-weak-hasheq))   ; pfont -> (hasheqv glyph -> advance)
 (define (glyph-advances pf glyphs)
   ;; glyphs: list of uint16 glyph ids -> list of flonum advances
+  (cond
+    [(and glyph-cache? (pair? glyphs))
+     (define h (or (hash-ref font-advances pf #f)
+                   (let ([n (make-hasheqv)]) (hash-set! font-advances pf n) n)))
+     (define missing (let loop ([gs glyphs] [acc '()])
+                       (cond [(null? gs) acc]
+                             [(or (hash-ref h (car gs) #f) (memv (car gs) acc)) (loop (cdr gs) acc)]
+                             [else (loop (cdr gs) (cons (car gs) acc))])))
+     (when (pair? missing)
+       (for ([g (in-list missing)] [a (in-list (glyph-advances* pf missing))])
+         (hash-set! h g a)))
+     (for/list ([g (in-list glyphs)]) (hash-ref h g))]
+    [else (glyph-advances* pf glyphs)]))
+(define (glyph-advances* pf glyphs)
   (define n (length glyphs))
   (cond
     [(zero? n) '()]
@@ -663,7 +692,7 @@
    (lambda (f lang)
      (define pf (->pfont f))
      (define glyphs (for/list ([ch (in-string sample-string)])
-                      (sk_typeface_unichar_to_glyph (tfrec-tf (pfont-rec pf)) (char->integer ch))))
+                      (typeface-glyph (tfrec-tf (pfont-rec pf)) (char->integer ch))))
      (define xs (if (loaded-font? f) (loaded-font-x-scale f) 1.0))
      (define ys (if (loaded-font? f) (loaded-font-y-scale f) 1.0))
      (define w (for/sum ([a (in-list (glyph-advances pf glyphs))]) (device-round-advance a xs)))
@@ -772,8 +801,25 @@
 (define (zero-width-char? ch)
   (or (< ch 32) (= ch 127) (<= #x200B ch #x200F) (= ch #xFEFF) (<= #xFE00 ch #xFE0F)))
 
+(define layout-results (make-hash))   ; (vector text pfont x-scale y-scale) -> computed
 (define (compute! l)
   (or (layout-computed l)
+      (let* ([base (layout-font l)]
+             [m (context-matrix (layout-context l))]
+             [key (and layout-cache?
+                       (< (string-length (layout-text l)) 200)
+                       (vector (layout-text l) base
+                               (if m (matrix-x-scale m) 1.0) (if m (matrix-y-scale m) 1.0)))]
+             [r (or (and key (hash-ref layout-results key #f))
+                    (compute-layout l))])
+        (when (and key (not (hash-ref layout-results key #f)))
+          (when (> (hash-count layout-results) 2000) (hash-clear! layout-results))
+          (hash-set! layout-results key r))
+        (set-layout-computed! l r)
+        r)))
+
+(define (compute-layout l)
+  (or #f
       (let* ([c (layout-context l)]
              [base (layout-font l)]
              [base-rec (pfont-rec base)]
@@ -785,7 +831,7 @@
                      #:result (values (reverse fonts) (reverse glyphs) unknown))
                     ([chr (in-string text)])
             (define ch (char->integer chr))
-            (define g (sk_typeface_unichar_to_glyph (tfrec-tf base-rec) ch))
+            (define g (typeface-glyph (tfrec-tf base-rec) ch))
             (cond
               [(positive? g) (values (cons base fonts) (cons g glyphs) unknown)]
               [(zero-width-char? ch) (values (cons base fonts) (cons PANGO_GLYPH_EMPTY glyphs) unknown)]
@@ -793,7 +839,7 @@
                (define fb (fallback-typeface base-rec ch))
                (if fb
                    (values (cons (get-pfont fb (pfont-size base) (pfont-aa? base) (pfont-hinted? base)) fonts)
-                           (cons (sk_typeface_unichar_to_glyph (tfrec-tf fb) ch) glyphs)
+                           (cons (typeface-glyph (tfrec-tf fb) ch) glyphs)
                            unknown)
                    (values (cons base fonts) (cons (bitwise-ior PANGO_GLYPH_UNKNOWN_FLAG ch) glyphs)
                            (add1 unknown)))])))
@@ -861,9 +907,7 @@
                       (max m (device-round-extent (pfont-ascent f) ctx-ys (pfont-hinted? f)))))
         (define dsc (for/fold ([m 0.0]) ([f (in-list fonts-used)])
                       (max m (device-round-extent (pfont-descent f) ctx-ys (pfont-hinted? f)))))
-        (define r (computed runs width asc dsc unknown keep))
-        (set-layout-computed! l r)
-        r)))
+        (computed runs width asc dsc unknown keep))))
 
 (define (string-utf-8-offset s start end)
   (for/sum ([ch (in-string s start end)]) (char-utf-8-length ch)))
@@ -952,7 +996,7 @@
     (call-with-user-canvas/offset
      cr
      (lambda (canvas paint dx dy)
-       (when color (sk_paint_set_color paint color))
+       (when color (set-paint-color! cr paint color))
        (define builder (cr-text-builder cr))
        (define rb (cr-scratch-runbuffer cr))
        (define uy (if snap? (snap y0* sy oy) y0*))
@@ -981,7 +1025,7 @@
   (call-with-user-canvas
    cr
    (lambda (canvas paint)
-     (when color (sk_paint_set_color paint color))
+     (when color (set-paint-color! cr paint color))
      (sk_canvas_draw_rect canvas (make-sk_rect (fl x) (fl y) (fl (+ x w)) (fl (+ y h))) paint))))
 
 (define (foreground-color l)
