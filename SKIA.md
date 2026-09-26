@@ -452,6 +452,43 @@ reached only for image surfaces with pixels, so a GPU-backed surface must keep
 `surface-pixels` #f (or skip `scaled-image-for`) and leave `shared-image` unset. The drawing
 fast paths (`draw-device-path!`, `m-uniform-scale`, glyph runs) do not touch surface plumbing.
 
+### Optimization round 2 (2026-09-25: #4, #5, #6, #7)
+
+Measured while working on racket/gui's keystroke path (racket-gui SKIA.md,
+"Optimization round 2"); tag `v0.5.0-perf2`.
+
+* **Lazy font setup (#7), done for Unix.** Resolving a font and racket/draw's 7
+  symbolic families (first `get-text-extent` with each, fresh process):
+  macOS Skia 7.5-7.9 ms vs Pango 42-70 ms (already faster, unchanged); Linux
+  (skia-krun VM) Skia **28-34 ms → 8-10 ms**, Pango 5.6 ms. Each miss in the
+  alias lists was a fontconfig match (~0.5-1 ms); on Unix the generic names
+  (`Serif`, `Sans`, `Monospace`, ...) now go to fontconfig's substitute in one
+  match, as Pango does, and the alias lists end in those generics. The text
+  extents of all 64 family/weight/style combinations are the same as before
+  and as Pango's. What is left on Linux: `Chancery` and `Symbol` still try
+  4-5 names before the generic (3-5 ms), once per process.
+* **Paint/shader caching and batching (#5): not done; the shim is not the
+  cost on macOS.** Splitting guibench's canvas (1500 `set-brush` +
+  `draw-rectangle`, fill and stroke) into the Cairo-level calls alone and
+  the whole: macOS Skia 3.95 ms Cairo-level / 9.25 ms whole vs Cairo 4.45 /
+  9.10 (at parity; the rest is `dc.rkt` and racket/class, the same code on
+  both). Linux: Skia 6.8-7.8 / 11.4 vs libcairo 4.7-4.9 / 8.0, i.e. ~2.5 ms per
+  1500 rectangles in the shim + Skia's CPU raster on arm64 Linux; a native
+  profile there was not possible (the VM shares the loaded Mac's cores and
+  repeated runs of one configuration varied 9-19 ms). Next step: `perf` in
+  the container on a quiet machine, then a rectangle fast path (a
+  `cairo_rectangle` path kept as a pending `sk_rect` until a fill/stroke).
+* **1:1 compositing (#6): unchanged.** A 1560x1120-pixel canvas composite is
+  0.73-0.81 ms whether the source has alpha or not, and drawing it with
+  `drawImage` + nearest sampling instead of `drawImageRect` made no difference
+  (Skia already uses its sprite blitter for an integer translation). It is
+  Skia's raster pipeline; what cut composite work in racket/gui is compositing
+  less (canvas damage: a keystroke frame is now 0.3-0.6% of the window).
+* **Text blobs and glyph cache (#4): not done.** After canvas damage, a
+  keystroke's frame is 0.08-0.15 ms of rendering on macOS, and text drawing
+  inside DrRacket's key handling is wxme's own `draw-text` calls (upstream
+  `dc.rkt`), which a blob cache in the shim would not reach.
+
 ## Rebasing on upstream
 
 ```sh
