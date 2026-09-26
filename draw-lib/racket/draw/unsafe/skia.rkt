@@ -28,6 +28,8 @@
    (if exe-dir
        (apply append
               (for/list ([n (in-list names)])
+                ;; next to the executable; on Android the exec-file is the app's host library, so
+                ;; this is the app's native library directory (lib/arm64-v8a in the APK)
                 (list (build-path exe-dir n)
                       ;; iOS app bundle: <App>.app/Frameworks/libSkiaSharp.framework/libSkiaSharp
                       (build-path exe-dir "Frameworks" "libSkiaSharp.framework" "libSkiaSharp")
