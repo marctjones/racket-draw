@@ -162,8 +162,9 @@
 (define (/i x y) (inexact->exact (ceiling (/ x y))))
 
 (define (pointer-fill! p v n)
-  (for ([i (in-range n)])
-    (ptr-set! p _ubyte i v)))
+  ;; one native memset: a byte-at-a-time loop through ptr-set! cost ~14M FFI calls for a full-screen
+  ;; backing store, seconds per window on the iOS bytecode interpreter (racket-mobile #49)
+  (memset p v n))
 
 (define bitmap%
   (class* object% (png-convertible<%>)
