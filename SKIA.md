@@ -489,6 +489,56 @@ Measured while working on racket/gui's keystroke path (racket-gui SKIA.md,
   inside DrRacket's key handling is wxme's own `draw-text` calls (upstream
   `dc.rkt`), which a blob cache in the shim would not reach.
 
+### Optimization round 3 (2026-09-27: #4, #5, #6; racket-gui #12); tag `v0.6.0-perf3`
+
+Four changes to `cairo-skia.rkt`/`pango-skia.rkt`, each behind an env switch
+(`PLT_SKIA_RECT_FAST`, `PLT_SKIA_PAINT_CACHE`, `PLT_SKIA_GLYPH_CACHE`,
+`PLT_SKIA_LAYOUT_CACHE`; `=0` disables, default on):
+
+* **Rectangle fast path (#5).** `cairo_rectangle` on an empty path, under an
+  axis-aligned CTM, is kept as a pending device-space rectangle (`cr-pend`)
+  instead of four `sk_path_*` calls; `cairo_fill`/`cairo_stroke` draw it with
+  `sk_canvas_draw_rect` directly, and any other path operation (or a second
+  `cairo_rectangle` on the same path) materializes it into the `sk_path` first,
+  so the path is identical to before once anything reads it.
+* **Cached fill/stroke paints (#5).** A context keeps one `sk_paint` for solid
+  fills (fills and Pango text; `set-paint-color!` tracks the last-set color so
+  same-color runs cost one `sk_paint_set_color` and nothing else) and one for
+  solid, undashed strokes (keyed on antialias/blend/color/width/cap/join/miter),
+  instead of `sk_paint_reset` + 3-6 setters per draw call.
+* **Glyph and advance caches (#4).** `sk_typeface_unichar_to_glyph` (per
+  typeface) and `sk_font_get_widths_bounds` (per font) results are memoized;
+  a layout's computed runs are also cached by (text, font, x/y-scale) for short
+  strings, so repeat `draw-text`/`get-text-extent` calls on the same string and
+  font skip shaping entirely.
+* **1:1 compositing (#6): still unchanged.** No `drawImage`/`drawImageRect`
+  variant, sampling option or unpremul avoidance moved the needle beyond noise
+  in isolated micro-benchmarks (`comp.rkt`, 1560x1120 composite, interleaved):
+  Skia's raster pipeline is the cost, as in round 2.
+
+**Before/after, macOS** (M5, guibench's canvas paint callback replayed on a
+bitmap dc — 1500 `set-brush`+`draw-rectangle` and 150 `draw-text`; 7 interleaved
+runs per config, `PLT_DRAW_BACKEND=skia`, CPU idle gated >=85%, medians):
+
+| metric (ms) | all off (round-2 baseline) | rect only | paint only | glyph only | layout only | all on |
+|---|---|---|---|---|---|---|
+| 1500 rectangles | 8.875 | 8.115 | 8.712 | 8.668 | 8.623 | **7.976** |
+| canvas frame (rects + texts) | 9.382 | 8.641 | 9.195 | 9.303 | 9.195 | **8.486** |
+| 150 `draw-text` alone | 0.474 | 0.465 | 0.466 | 0.471 | 0.466 | 0.463 |
+| `draw-bitmap` x20 | 3.627 | 3.626 | 3.642 | 3.617 | 3.651 | 3.618 |
+
+A modest, consistent, non-regressing ~10% on the rectangle-heavy frame, driven
+mainly by the rectangle fast path; as round 2 found, the shim is not macOS's
+bottleneck, so the ceiling here is small. **Linux** (the platform racket-gui
+#12 is about): a `perf` profile of the rectangle loop alone (skia-krun VM,
+switches off) attributes only 13% of samples to `libSkiaSharp`, 58% to Racket
+(shim + `dc.rkt`/class), 20% to the kernel; with the switches on, total
+samples fell ~20% (6597 -> 5276 at the same sample rate), consistent with the
+shim being most of racket-gui #12's ~2.5 ms/1500-rect gap over libcairo. A
+rigorous gated Linux A/B (guibench Skia vs GTK, interleaved, idle-gated) is
+still pending a quiet run of the container; do that next and update this
+table and racket-gui #12 with the result.
+
 ## Rebasing on upstream
 
 ```sh
