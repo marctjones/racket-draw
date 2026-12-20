@@ -11,7 +11,9 @@
 ;; ---------------------------------------------------------------- library lookup
 (define-runtime-path here ".")
 
-(define (candidate-paths)
+;; Where to look for a native library of the Skia backend, named by its base name
+;; ("libSkiaSharp", "libHarfBuzzSharp"), in order.
+(define (candidate-paths [base "libSkiaSharp"])
   (define exe (find-system-path 'exec-file))
   (define exe-dir
     (let ([p (if (relative-path? exe)
@@ -20,10 +22,10 @@
       (let-values ([(base name dir?) (split-path (path->complete-path p))])
         (and (path? base) base))))
   (define names
-    (case (system-type)
-      [(macosx) '("libSkiaSharp.dylib")]
-      [(windows) '("libSkiaSharp.dll")]
-      [else '("libSkiaSharp.so")]))
+    (list (string-append base (case (system-type)
+                                [(macosx) ".dylib"]
+                                [(windows) ".dll"]
+                                [else ".so"]))))
   (append
    (if exe-dir
        (apply append
@@ -32,10 +34,10 @@
                 ;; this is the app's native library directory (lib/arm64-v8a in the APK)
                 (list (build-path exe-dir n)
                       ;; iOS app bundle: <App>.app/Frameworks/libSkiaSharp.framework/libSkiaSharp
-                      (build-path exe-dir "Frameworks" "libSkiaSharp.framework" "libSkiaSharp")
+                      (build-path exe-dir "Frameworks" (string-append base ".framework") base)
                       (build-path exe-dir "Frameworks" n)
                       ;; macOS app bundle: Contents/MacOS/<exe> -> Contents/Frameworks
-                      (build-path exe-dir 'up "Frameworks" "libSkiaSharp.framework" "libSkiaSharp")
+                      (build-path exe-dir 'up "Frameworks" (string-append base ".framework") base)
                       (build-path exe-dir 'up "Frameworks" n)
                       (build-path exe-dir 'up "lib" n))))
        '())
@@ -334,6 +336,9 @@
   [sk_typeface_get_font_slant (_fun _pointer -> _int)]
   [sk_typeface_is_fixed_pitch (_fun _pointer -> _stdbool)]
   [sk_typeface_unichar_to_glyph (_fun _pointer _int32 -> _uint16)]
+  [sk_typeface_get_units_per_em (_fun _pointer -> _int)]
+  [sk_typeface_get_table_size (_fun _pointer _uint32 -> _size)]
+  [sk_typeface_get_table_data (_fun _pointer _uint32 _size _size _pointer -> _size)]
   [sk_typeface_unref (_fun _pointer -> _void)]
   [sk_font_new_with_values (_fun _pointer _float _float _float -> _pointer)]
   [sk_font_delete (_fun _pointer -> _void)]

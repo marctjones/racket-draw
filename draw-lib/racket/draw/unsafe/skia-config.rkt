@@ -10,12 +10,18 @@
 ;; directory, where the host library that embeds Racket is the `exec-file`), then the development
 ;; tree, then the system search path (on Android, the app's linker namespace).
 (provide skia-lib-path
+         harfbuzz-lib-path
          skia-font-directories
          draw-backend
          shim-opt)
 
 ;; #f or a path string naming libSkiaSharp
 (define skia-lib-path (make-parameter #f))
+
+;; #f, a path string naming libHarfBuzzSharp (or another HarfBuzz build), or 'none to
+;; draw text without shaping. Looked up like libSkiaSharp (env HARFBUZZ_LIB first); when no
+;; HarfBuzz is found, text is drawn one glyph per code point, as before shaping existed.
+(define harfbuzz-lib-path (make-parameter #f))
 
 ;; extra directories whose .ttf/.otf files are registered as font families
 (define skia-font-directories (make-parameter '()))
