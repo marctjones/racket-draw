@@ -29,36 +29,53 @@ The commit also corrects the manual, which named the argument `#:get-data-from-f
 | `jpeg-document.rkt`: is the JPEG data in the PDF, PostScript and SVG, without metadata, and gone after the bitmap is changed? | fails, 9 checks | passes |
 | `jpeg-data.rkt`: preparing the data, including damaged and unusual files | cannot apply, since it tests code that the patch adds | passes |
 
-Both are in `draw-test/tests/racket/draw/`. The failing checks are the ones that look for the JPEG data in a document.
+The results are the same on Linux x86_64, macOS 15 (Apple silicon) and Windows Server 2022 (x86_64). Both are in `draw-test/tests/racket/draw/`. The failing checks are the ones that look for the JPEG data in a document.
 
-A PDF and an SVG file with a photo drawn whole, with transparency, as a section and rotated were also rendered with and without the patch, the PDF by Poppler and the SVG by Chromium. The largest difference in any pixel was 11 of 255 in the PDF and 16 of 255 in the SVG. For PostScript, the test decodes the data in the document and finds the original, but no PostScript file was rendered.
+On Linux, a PDF and an SVG file with a photo drawn whole, with transparency, as a section and rotated were also rendered with and without the patch, the PDF by Poppler and the SVG by Chromium. The largest difference in any pixel was 11 of 255 in the PDF and 16 of 255 in the SVG. For PostScript, the test decodes the data in the document and finds the original, but no PostScript file was rendered.
 
 ## Performance, before and after
 
 A 2000x1500 photo-like image, JPEG file of 675 KB, read with `#:save-data-from-file? #t`:
 
-| Measurement | Unpatched | Patched |
-|---|---|---|
-| PDF | 7,695 KB, 337 ms | 676 KB, 5 ms |
-| PostScript | 9,891 KB, 985 ms | 870 KB, 32 ms |
-| SVG | 6,182 KB, 960 ms | 900 KB, 7 ms |
-| Load the file | 89.8 ms | 90.2 ms |
-| Draw to another bitmap | 2.3 ms | 2.2 ms |
+| Document | System | Unpatched | Patched |
+|---|---|---|---|
+| PDF | Linux | 7,691 KB, 314 ms | 676 KB, 2.9 ms |
+| | macOS | 7,695 KB, 237 ms | 676 KB, 2.4 ms |
+| | Windows | 7,691 KB, 318 ms | 676 KB, 2.7 ms |
+| PostScript | Linux | 9,886 KB, 1026 ms | 871 KB, 28 ms |
+| | macOS | 9,891 KB, 875 ms | 870 KB, 33 ms |
+| | Windows | 9,886 KB, 965 ms | 871 KB, 27 ms |
+| SVG | Linux | 6,230 KB, 949 ms | 901 KB, 6.2 ms |
+| | macOS | 6,182 KB, 599 ms | 900 KB, 6.4 ms |
+| | Windows | 6,230 KB, 905 ms | 901 KB, 5.1 ms |
 
 A 400x300 image, JPEG file of 28 KB:
 
-| Measurement | Unpatched | Patched |
-|---|---|---|
-| PDF | 248 KB, 13.0 ms | 29 KB, 0.9 ms |
-| PostScript | 320 KB, 35.1 ms | 38 KB, 2.0 ms |
-| SVG | 237 KB, 36.5 ms | 37 KB, 0.8 ms |
-| Load the file | 4.0 ms | 4.0 ms |
+| Document | System | Unpatched | Patched |
+|---|---|---|---|
+| PDF | Linux | 248 KB, 12.0 ms | 29 KB, 0.7 ms |
+| | macOS | 248 KB, 9.8 ms | 29 KB, 0.5 ms |
+| | Windows | 248 KB, 12.2 ms | 29 KB, 0.7 ms |
+| PostScript | Linux | 320 KB, 35.4 ms | 38 KB, 1.7 ms |
+| | macOS | 320 KB, 31.2 ms | 38 KB, 2.3 ms |
+| | Windows | 320 KB, 35.0 ms | 38 KB, 2.3 ms |
+| SVG | Linux | 237 KB, 36.3 ms | 37 KB, 0.7 ms |
+| | macOS | 237 KB, 23.8 ms | 37 KB, 0.6 ms |
+| | Windows | 237 KB, 35.2 ms | 37 KB, 0.6 ms |
 
-Without `#:save-data-from-file? #t`, sizes are identical and times are the same to within what varies from run to run.
+What it costs, for the large image:
 
-The cost is one more copy of the JPEG data while the bitmap lives, here 0.7 MB beside 12 MB of pixels. That is worked out from the code. In the measurement it was too small to tell from the variation.
+| Step | System | Unpatched | Patched |
+|---|---|---|---|
+| Load the file | Linux | 98.8 ms | 100.5 ms |
+| | macOS | 71.8 ms | 73.5 ms |
+| | Windows | 68.9 ms | 70.6 ms |
 
-Measured with `our-patches/compare.rkt`: the median of three rounds, unpatched and patched taking turns, Racket 9.4 on Linux x86_64 (Intel Xeon, 2.1 GHz, a virtual machine).
+Loading takes about 2 ms longer, to prepare and copy the JPEG data. That is close to the variation between runs. The patch also keeps one more copy of the JPEG data while the bitmap lives, here 0.7 MB beside 12 MB of pixels. That is worked out from the code: the measured memory for one bitmap varied by more than that between runs, in both directions.
+
+Without `#:save-data-from-file? #t`, the documents have the same size, and times show no consistent difference.
+
+Measured with `our-patches/compare.rkt` and the released Racket 9.4 on GitHub's machines, 2026-12-31, the median of three rounds. Compare the columns, not the systems: the machines differ.
 
 ## Alternatives and tradeoffs
 
@@ -75,4 +92,4 @@ Also to know:
 
 ## Not tested
 
-Windows and macOS, printing, and viewers other than Poppler and Chromium.
+Macs with Intel processors, Windows on ARM64, Linux on ARM64, printing, and viewers other than Poppler and Chromium.

@@ -24,28 +24,49 @@ When the check fails, the buffer is freed before the slower path starts. Nothing
 
 `draw-test/tests/racket/draw/draw-text-leak.rkt` draws a 400-character string with one Chinese character 5,000 times and looks at the size of the process.
 
-| Code | Result |
-|---|---|
-| Unpatched | fails: `draw-text-leak: process grew by 39232 KB` |
-| Patched | passes |
+| System | Unpatched | Patched |
+|---|---|---|
+| Linux x86_64 (Ubuntu 24.04) | fails: process grew by 39,168 KB | passes |
+| macOS 15, Apple silicon | fails: process grew by 40,144 KB | passes |
+| Windows Server 2022, x86_64 | fails: process grew by 41,900 KB | passes |
 
-It reads `/proc`, so on other systems than Linux it passes without checking anything.
+Nine older drawing tests (`jpeg`, `font`, `bmp`, `gif`, `color`, `record-dc`, `unsafe-draw`, `parallel`, `clip-check`) pass on all three systems, with and without the patches. The tests that need a window were run only on Linux: `scale-png.rkt` passes, and `dc.rkt` reports `scale-2-height: expected 17.0; got 34.0` with and without the patches.
 
 ## Performance, before and after
 
-| Measurement | Unpatched | Patched |
-|---|---|---|
-| One font, 20 characters: time per draw | 6.44 µs | 6.36 µs |
-| One font, 400 characters: time per draw | 41.39 µs | 40.98 µs |
-| Two fonts, 20 characters: time per draw | 25.05 µs | 24.58 µs |
-| Two fonts, 400 characters: time per draw | 292.87 µs | 291.72 µs |
-| One font: growth in 10,000 draws | 0 KB | 0 KB |
-| Two fonts, 20 characters: growth in 10,000 draws | 4,064 KB | 0 KB |
-| Two fonts, 400 characters: growth in 10,000 draws | 78,292 KB | 0 KB |
+Memory lost in 10,000 draws:
 
-The patch does not change the speed: the time differences are 2% or less, which is within what varies from run to run. The gain is the memory.
+| String | System | Unpatched | Patched |
+|---|---|---|---|
+| Two fonts, 20 characters | Linux | 4,064 KB | 0 KB |
+| | macOS | 3,968 KB | 0 KB |
+| | Windows | 4,296 KB | 0 KB |
+| Two fonts, 400 characters | Linux | 78,284 KB | 0 KB |
+| | macOS | 80,320 KB | 0 KB |
+| | Windows | 83,800 KB | 0 KB |
 
-Measured with `our-patches/compare.rkt`: the median of three rounds, unpatched and patched taking turns, Racket 9.4 on Linux x86_64 (Intel Xeon, 2.1 GHz, a virtual machine).
+Strings in one font lose nothing with either.
+
+Time for one draw in microseconds, the median of 12 runs. The last column is the unpatched code measured a second time, so the difference between it and the first shows how much is noise:
+
+| String | System | Unpatched | Patched | Unpatched again |
+|---|---|---|---|---|
+| One font, 20 characters | Linux | 6.22 | 6.23 | 6.25 |
+| | macOS | 4.89 | 4.93 | 4.89 |
+| | Windows | 13.34 | 13.23 | 13.42 |
+| One font, 400 characters | Linux | 33.4 | 33.4 | 33.4 |
+| | macOS | 35.6 | 35.6 | 35.5 |
+| | Windows | 37.5 | 37.3 | 37.4 |
+| Two fonts, 20 characters | Linux | 25.9 | 25.6 | 25.9 |
+| | macOS | 17.0 | 16.8 | 17.1 |
+| | Windows | 30.9 | 30.8 | 31.0 |
+| Two fonts, 400 characters | Linux | 273 | 267 | 273 |
+| | macOS | 185.5 | 185.9 | 187.0 |
+| | Windows | 341 | 340 | 341 |
+
+The patch does not make drawing slower. An earlier run on macOS, with three rounds and the unpatched code always first, showed the patched code 12 to 30% slower, even for text in one font, where the patch changes nothing. It did not repeat in the run above, which changes the order and has the control, so it was noise.
+
+Measured with `our-patches/compare.rkt` and the released Racket 9.4 on GitHub's machines, 2026-12-31. Compare the columns, not the systems: the machines differ.
 
 ## Alternatives and tradeoffs
 
@@ -57,4 +78,4 @@ The patch is the smallest change. What it leaves open: if an error were raised b
 
 ## Not tested
 
-Windows and macOS. The changed code is the same on all systems, but only Linux was run.
+Macs with Intel processors, Windows on ARM64, and Linux on ARM64.
