@@ -334,7 +334,7 @@
 
     ;; Claim memory proportional to the size of the bitmap, which
     ;; helps the GC see that we're using that much memory:
-    (set! shadow (make-phantom-bytes (* width height 4)))
+    (set! shadow (make-phantom-bytes (* (*i width backing-scale) (*i height backing-scale) 4)))
 
     ;; Use for non-alpha color bitmaps when they are used as a mask:
     (define/public (drop-alpha-s)
