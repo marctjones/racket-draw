@@ -1332,7 +1332,7 @@
                            (align-x xm1) (align-y ym1)
                            (align-x xm2) (align-y ym2)
                            (align-x x22) (align-y y22)))
-         (cairo_line_to cr (align-x x3) (align-x y3)))
+         (cairo_line_to cr (align-x x3) (align-y y3)))
        (draw cr #f #t)))
 
     (def/public (draw-path [dc-path% path]
