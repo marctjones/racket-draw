@@ -3,7 +3,6 @@ name: Our patches
 on:
   push:
     branches: [all-patches]
-    paths-ignore: ['**.md']
 permissions:
   contents: read
 concurrency:

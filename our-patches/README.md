@@ -14,4 +14,4 @@ To review a patch, compare its branch with `upstream-master`. The numbers are th
 
 `compare.rkt` runs the tests and `measure.rkt` on `upstream-master` and on `all-patches`, or on two other commits, and prints both results.
 
-On GitHub, `.github/workflows/our-patches.yml` runs it on Linux, macOS and Windows when `all-patches` is pushed with more than text changed. `open-faults.rkt` shows on each whether faults without a patch (81 to 84) are there.
+On GitHub, `.github/workflows/our-patches.yml` runs it on Linux, macOS and Windows when `all-patches` is pushed, unless it was made with `SKIP_TESTS=1`. `open-faults.rkt` shows on each whether faults without a patch (81 to 84) are there.
