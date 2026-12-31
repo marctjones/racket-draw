@@ -560,7 +560,9 @@
          [bstr (make-bytes BUFFER-SIZE)]
          [in (car (ptr-ref (jpeg_decompress_struct-client_data m) _scheme))])
     (let* ([len (read-bytes! bstr in)]
-           [len (if (zero? len)
+           [len (if (eof-object? len)
+                    ;; Like libjpeg's own sources, pretend that the
+                    ;; image ends here; missing parts are gray
                     (begin
                       (bytes-set! bstr 0 #xFF)
                       (bytes-set! bstr 1 JPEG_EOI)
