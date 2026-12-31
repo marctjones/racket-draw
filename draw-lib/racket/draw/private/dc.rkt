@@ -1746,32 +1746,35 @@
                                   [first-font (vector-ref (hash-ref layouts (char->integer (string-ref s 0))) 3)]
                                   [first-ascent (and first-v (fl- (vector-ref first-v 1) (vector-ref first-v 2)))])
                               (and
-                               (let loop ([i 0])
-                                 (or (= i len)
-                                     (let* ([ch (string-ref s i)]
-                                            [chi (char->integer ch)]
-                                            [layout-info (hash-ref layouts chi)]
-                                            [font (vector-ref layout-info 3)]
-                                            [glyphs (vector-ref layout-info 4)]
-                                            [v (hash-ref cache chi #f)])
-                                       (and font
-                                            v
-                                            (not (emoji? ch))
-                                            ;; Need the same font for all glyphs for the fast path:
-                                            (ptr-equal? first-font font)
-                                            ;; The slow path uses a top-left corner, this fast
-                                            ;; path uses a baseline, so only use the fast path
-                                            ;; if those two are consistent:
-                                            (fl= first-ascent (fl- (vector-ref v 1) (vector-ref v 2)))
-                                            ;; Assume that the rect of the characters will pan out,
-                                            ;; and start filling in the glyph-info array:
-                                            (memcpy glyph-infos i glyphs 1 _PangoGlyphInfo)
-                                            ;; Adjust width to be consistent with measured widths
-                                            ;; used when drawing individual characters.
-                                            ;; This is `set-PangoGlyphInfo-width!', but without
-                                            ;; computing an intermediate pointer:
-                                            (ptr-set! glyph-infos _uint32 'abs (+ (* i pgi-size) 4) (vector-ref v 5))
-                                            (loop (add1 i))))))
+                               (or
+                                (let loop ([i 0])
+                                  (or (= i len)
+                                      (let* ([ch (string-ref s i)]
+                                             [chi (char->integer ch)]
+                                             [layout-info (hash-ref layouts chi)]
+                                             [font (vector-ref layout-info 3)]
+                                             [glyphs (vector-ref layout-info 4)]
+                                             [v (hash-ref cache chi #f)])
+                                        (and font
+                                             v
+                                             (not (emoji? ch))
+                                             ;; Need the same font for all glyphs for the fast path:
+                                             (ptr-equal? first-font font)
+                                             ;; The slow path uses a top-left corner, this fast
+                                             ;; path uses a baseline, so only use the fast path
+                                             ;; if those two are consistent:
+                                             (fl= first-ascent (fl- (vector-ref v 1) (vector-ref v 2)))
+                                             ;; Assume that the rect of the characters will pan out,
+                                             ;; and start filling in the glyph-info array:
+                                             (memcpy glyph-infos i glyphs 1 _PangoGlyphInfo)
+                                             ;; Adjust width to be consistent with measured widths
+                                             ;; used when drawing individual characters.
+                                             ;; This is `set-PangoGlyphInfo-width!', but without
+                                             ;; computing an intermediate pointer:
+                                             (ptr-set! glyph-infos _uint32 'abs (+ (* i pgi-size) 4) (vector-ref v 5))
+                                             (loop (add1 i))))))
+                                ;; Not all characters fit the fast path:
+                                (begin (free glyph-infos) #f))
                                ;; If we get here, we can use the fast way:
                                (let ([glyph-string (make-PangoGlyphString len
                                                                           glyph-infos
