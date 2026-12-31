@@ -1,0 +1,15 @@
+# Our own patches to racket/draw
+
+Nothing here is sent to Racket's developers unless Marc says so.
+
+| Branch | What it holds |
+|---|---|
+| `upstream-master` | A plain copy of the original. Every patch starts at commit b7338af on it. |
+| `patch/80-draw-text-leak` | One commit: `draw-text` leaks memory when a string needs a second font ([write-up](fixes/issue-80.md)) |
+| `patch/88-jpeg-in-documents` | One commit: JPEG images are recompressed in documents ([write-up](fixes/issue-88.md)) |
+| `patch-notes` | This folder: write-ups and scripts |
+| `all-patches` | The notes and every `patch/` branch merged. `all-patches.sh` makes it anew, so nobody commits to it. |
+
+To review a patch, compare its branch with `upstream-master`. The numbers are those of the issues in marctjones/racket.
+
+`compare.rkt` runs the tests and `measure.rkt` on `upstream-master` and on `all-patches`, or on two other commits, and prints both results.
