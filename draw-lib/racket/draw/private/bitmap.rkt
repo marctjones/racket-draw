@@ -11,12 +11,14 @@
          "../unsafe/cairo.rkt"
          "../unsafe/png.rkt"
          "../unsafe/jpeg.rkt"
+         (only-in "../unsafe/pango.rkt" g_malloc g_free g_free-address)
          "../xbm.rkt"
          "../xpm.rkt"
          "../bmp.rkt"
          "../gif.rkt"
          "local.rkt"
          "color.rkt"
+         "jpeg-data.rkt"
          "lock.rkt")
 
 (provide bitmap%
@@ -336,6 +338,24 @@
     ;; helps the GC see that we're using that much memory:
     (set! shadow (make-phantom-bytes (* width height 4)))
 
+    ;; If the bitmap was loaded from a JPEG file and we have the file's
+    ;; content, attach the content to the surface, so that Cairo can put
+    ;; it in PDF, PostScript, or SVG output instead of the pixels. Cairo
+    ;; drops the attached data when the surface is flushed or drawn to,
+    ;; and it must not be attached while the surface is marked as dirty.
+    (define/private (attach-jpeg-data)
+      (define jpeg-bstr (and s
+                             data-from-file
+                             (jpeg-image-data (vector-ref data-from-file 2))))
+      (when jpeg-bstr
+        (define len (bytes-length jpeg-bstr))
+        (define mem (g_malloc len))
+        (memcpy mem jpeg-bstr len)
+        (unless (= CAIRO_STATUS_SUCCESS
+                   (cairo_surface_set_mime_data s "image/jpeg" mem len g_free-address mem))
+          (g_free mem))))
+    (attach-jpeg-data)
+
     ;; Use for non-alpha color bitmaps when they are used as a mask:
     (define/public (drop-alpha-s)
       (set! alpha-s-up-to-date? #f)
@@ -405,6 +425,7 @@
       (set! width (if s (cairo_image_surface_get_width s) 0))
       (set! height (if s (cairo_image_surface_get_height s) 0))
       (set! shadow (make-phantom-bytes (* width height 4)))
+      (attach-jpeg-data)
       (and s #t))
 
     (define/private (do-load-bitmap in kind bg complain-on-failure? save-data-from-file?)
