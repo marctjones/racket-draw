@@ -7,7 +7,8 @@
 
 ;; Measures what our patches change. "compare.rkt" runs it on the
 ;; unpatched and the patched code. Prints one line per measurement:
-;; name, tab, value, tab, unit.
+;; name, tab, value, tab, unit. With the argument "text-times", only the
+;; times of `draw-text`.
 
 (define (report name value unit)
   (printf "~a\t~a\t~a\n" name (/ (round (* 100.0 value)) 100.0) unit))
@@ -57,7 +58,7 @@
 ;; ----------------------------------------
 ;; draw-text
 
-(define (measure-text)
+(define (measure-text #:memory? memory?)
   (define dc (send (make-bitmap 400 60) make-dc))
   (define (draw s n) (for ([i (in-range n)]) (send dc draw-text s 0 0)))
   (for ([(name str) (in-dict* `(("one font, 20 characters" . ,(make-string 20 #\a))
@@ -67,11 +68,12 @@
     (define n (if (> (string-length str) 100) 200 2000))
     (report (string-append "draw-text, " name ": time per draw")
             (* 1000 (time-ms #:per-run n (lambda () (draw str 1)))) "us")
-    (draw str 1000)
-    (define before (process-kb))
-    (draw str 10000)
-    (report (string-append "draw-text, " name ": growth in 10000 draws")
-            (- (process-kb) before) "KB")))
+    (when memory?
+      (draw str 1000)
+      (define before (process-kb))
+      (draw str 10000)
+      (report (string-append "draw-text, " name ": growth in 10000 draws")
+              (- (process-kb) before) "KB"))))
 
 (define (in-dict* l) (in-parallel (map car l) (map cdr l)))
 
@@ -136,5 +138,6 @@
               (/ (- (process-kb) before) 10) "KB")
       (void (send (last kept) get-width)))))
 
-(measure-text)
-(measure-jpeg)
+(define text-times? (equal? (current-command-line-arguments) (vector "text-times")))
+(measure-text #:memory? (not text-times?))
+(unless text-times? (measure-jpeg))

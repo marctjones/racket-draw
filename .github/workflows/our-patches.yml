@@ -3,6 +3,7 @@ name: Our patches
 on:
   push:
     branches: [all-patches]
+    paths-ignore: ['**.md']
 permissions:
   contents: read
 concurrency:
@@ -40,4 +41,9 @@ jobs:
       - name: Compare
         run: |
           set -o pipefail
-          racket our-patches/compare.rkt | tee -a "$GITHUB_STEP_SUMMARY"
+          racket our-patches/compare.rkt --rounds 1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Faults without a patch yet
+        if: always()
+        run: |
+          set -o pipefail
+          racket our-patches/open-faults.rkt | tee -a "$GITHUB_STEP_SUMMARY"
