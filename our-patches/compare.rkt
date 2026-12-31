@@ -13,23 +13,23 @@
 ;; "measure.rkt", on the code without our patches and with them, and
 ;; prints both results as tables.
 ;;
-;;   racket our-patches/compare.rkt [--rounds <n>] [--text-rounds <n>] [<patched commit>]
+;;   racket our-patches/compare.rkt [--rounds <n>] [--control-rounds <n>] [<patched commit>]
 ;;
 ;; The default is origin/all-patches. The unpatched code is where that
 ;; left origin/upstream-master. Needs the packages draw-lib,
 ;; rackunit-lib, icons, and compiler-lib. Exits with an error if a test
 ;; of ours fails with the patches.
 
-(define new-tests '("draw-text-leak" "jpeg-document"))
+(define new-tests '("draw-text-leak" "spline" "cut-off-images" "bitmap-memory" "jpeg-document"))
 (define old-tests '("jpeg" "font" "bmp" "gif" "color" "record-dc" "unsafe-draw" "parallel" "clip-check"))
 
 (define rounds 3)
-(define text-rounds 12)
+(define control-rounds 12)
 (define patched-commit
   (command-line
    #:once-each
    [("--rounds") n "How often to measure; the median counts (default: 3)" (set! rounds (string->number n))]
-   [("--text-rounds") n "How often to time draw-text with a control (default: 12)" (set! text-rounds (string->number n))]
+   [("--control-rounds") n "How often to measure short times with a control (default: 12)" (set! control-rounds (string->number n))]
    #:args ([patched "origin/all-patches"])
    patched))
 
@@ -130,21 +130,21 @@
          (printf "| ~a | ~a | ~a |\n" (car row) (value befores) (value afters))))
      (flush-output)
 
-     ;; Differences in `draw-text` times are small, so time the
+     ;; Differences in short times are small, so measure the
      ;; unpatched code twice: how much those two differ is noise
      (define runs (make-hash))
-     (for ([i (in-range text-rounds)])
+     (for ([i (in-range control-rounds)])
        (define order (list (cons 'unpatched unpatched) (cons 'patched patched) (cons 'control unpatched)))
        (define-values (head tail) (split-at order (modulo i 3)))
        (for ([who (in-list (append tail head))])
-         (hash-update! runs (car who) (lambda (l) (cons (measure (cdr who) "text-times") l)) '())))
-     (unless (zero? text-rounds)
-       (printf "\nMedian of ~a runs (fastest to slowest), in microseconds:\n\n" text-rounds)
+         (hash-update! runs (car who) (lambda (l) (cons (measure (cdr who) "times") l)) '())))
+     (unless (zero? control-rounds)
+       (printf "\nMedian of ~a runs (fastest to slowest):\n\n" control-rounds)
        (printf "| Measurement | Unpatched | Patched | Unpatched again |\n|---|---|---|---|\n")
        (for ([row (in-list (car (hash-ref runs 'unpatched)))])
          (define (cell who)
            (define values (for/list ([r (in-list (hash-ref runs who))]) (cadr (assoc (car row) r))))
-           (format "~a (~a to ~a)" (median values) (apply min values) (apply max values)))
+           (format "~a ~a (~a to ~a)" (median values) (third row) (apply min values) (apply max values)))
          (printf "| ~a | ~a | ~a | ~a |\n" (car row) (cell 'unpatched) (cell 'patched) (cell 'control))))
      (andmap values results))
    (lambda ()

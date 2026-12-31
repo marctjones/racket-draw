@@ -7,8 +7,8 @@
 
 ;; Measures what our patches change. "compare.rkt" runs it on the
 ;; unpatched and the patched code. Prints one line per measurement:
-;; name, tab, value, tab, unit. With the argument "text-times", only the
-;; times of `draw-text`.
+;; name, tab, value, tab, unit. With the argument "times", only the
+;; short times that `compare.rkt` measures with a control.
 
 (define (report name value unit)
   (printf "~a\t~a\t~a\n" name (/ (round (* 100.0 value)) 100.0) unit))
@@ -26,8 +26,8 @@
      (/ (- (current-inexact-milliseconds) start) n))))
 
 ;; The same as in "draw-text-leak.rkt"
-(define (process-kb)
-  (for ([i (in-range 3)]) (collect-garbage) (sleep 0.02))
+(define (process-kb #:collect? [collect? #t])
+  (when collect? (for ([i (in-range 3)]) (collect-garbage) (sleep 0.02)))
   (case (system-type)
     [(windows)
      ;; PagefileUsage in PROCESS_MEMORY_COUNTERS: two 32-bit fields
@@ -138,6 +138,52 @@
               (/ (- (process-kb) before) 10) "KB")
       (void (send (last kept) get-width)))))
 
-(define text-times? (equal? (current-command-line-arguments) (vector "text-times")))
-(measure-text #:memory? (not text-times?))
-(unless text-times? (measure-jpeg))
+;; ----------------------------------------
+;; draw-spline
+
+(define (measure-spline)
+  (define dc (send (make-bitmap 400 400) make-dc))
+  (for ([smoothing '(smoothed aligned)])
+    (send dc set-smoothing smoothing)
+    (report (format "draw-spline, ~a: time per draw" smoothing)
+            (* 1000 (time-ms #:per-run 2000 (lambda () (send dc draw-spline 10 10 200 350 390 10)))) "us")))
+
+;; ----------------------------------------
+;; Reading a whole PNG file (for JPEG, see above)
+
+(define (measure-png)
+  (define bm (read-bitmap (open-input-bytes (make-jpeg 1000 750)) 'jpeg))
+  (define o (open-output-bytes))
+  (send bm save-file o 'png)
+  (define png (get-output-bytes o))
+  (report "PNG 1000x750: load" (time-ms (lambda () (read-bitmap (open-input-bytes png) 'png))) "ms"))
+
+;; ----------------------------------------
+;; Bitmaps that are used once, such as for an animation
+
+(define (measure-bitmaps)
+  (for ([scale '(1.0 2.0)])
+    (define (use-one)
+      (define dc (send (make-bitmap 1000 1000 #:backing-scale scale) make-dc))
+      (send dc draw-rectangle 10 10 500 500))
+    (define start-kb (process-kb))
+    (define start-gc (current-gc-milliseconds))
+    (define-values (ms peak-kb)
+      (for/fold ([ms 0] [peak-kb 0]) ([i (in-range 40)])
+        (define start (current-inexact-milliseconds))
+        (for ([j (in-range 5)]) (use-one))
+        (values (+ ms (- (current-inexact-milliseconds) start))
+                (max peak-kb (process-kb #:collect? #f)))))
+    (define (name what) (format "200 bitmaps of 1000x1000 at scale ~a, used once: ~a" scale what))
+    (report (name "highest memory") (/ (- peak-kb start-kb) 1024) "MB")
+    (report (name "time for each") (/ ms 200) "ms")
+    (report (name "of that, garbage collection")
+            (/ (max 0 (- (current-gc-milliseconds) start-gc)) 200) "ms")))
+
+(define times-only? (equal? (current-command-line-arguments) (vector "times")))
+(measure-text #:memory? (not times-only?))
+(measure-spline)
+(measure-png)
+(unless times-only?
+  (measure-bitmaps)
+  (measure-jpeg))
