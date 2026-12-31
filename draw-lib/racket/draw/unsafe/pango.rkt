@@ -104,11 +104,16 @@
 (define-syntax-rule (_pfun spec ...)
   (_fun #:lock-name (or cairo-lock-name "pango-lock") spec ...))
 
-(provide g_object_unref g_free)
+(provide g_object_unref g_free g_malloc g_free-address)
 (define-gobj g_object_unref (_pfun _pointer -> _void)
   #:wrap (deallocator))
 (define-glib g_free (_pfun _pointer -> _void)
   #:wrap (deallocator))
+;; Not automatically freed, unlike other results that use `g_free`:
+(define-glib g_malloc (_pfun _size -> _pointer))
+;; For C code that needs a function to free a `g_malloc` result:
+(define-glib g_free-address _fpointer
+  #:c-id g_free)
 
 ;; For working around a Win32 Pango bug (see `unref-font-map'):
 (define _GQueue (_cpointer 'GQueue))

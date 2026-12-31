@@ -328,6 +328,10 @@
 (define-cairo cairo_surface_finish (_cfun _cairo_surface_t -> _void))
 (define-cairo cairo_surface_flush (_cfun _cairo_surface_t -> _void))
 (define-cairo cairo_surface_mark_dirty (_cfun _cairo_surface_t -> _void))
+(define-cairo cairo_surface_set_mime_data (_cfun _cairo_surface_t _string/utf-8
+                                                 _pointer _ulong
+                                                 _fpointer _pointer
+                                                 -> _int))
 (define-cairo cairo_image_surface_create (_cfun _int _int _int -> _cairo_surface_t)
   #:wrap (allocator cairo_surface_destroy))
 (define-cairo cairo_ps_surface_create (_cfun _path _double* _double* -> _cairo_surface_t)

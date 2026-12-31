@@ -135,6 +135,19 @@ Returns the bitmap's @tech{backing scale}.
   returns the contents of the loaded file as bytes. Otherwise,
   it returns @racket[#f].
 
+  When the content is a JPEG image, saving it also affects drawing the
+  bitmap to a @racket[pdf-dc%], @racket[post-script-dc%], or
+  @racket[svg-dc%]: the document includes the compressed JPEG data
+  instead of the decoded pixels, which makes the document smaller,
+  faster to write, and free of further loss. Metadata in the JPEG file,
+  such as Exif data and comments, is not included in the document. The
+  decoded pixels are used, as for any other bitmap, if the bitmap has
+  been drawn to, if its pixels have been accessed (as with
+  @method[bitmap% get-argb-pixels], @method[bitmap% set-argb-pixels],
+  or @method[bitmap% save-file]), if it is drawn by way of a
+  @racket[record-dc%], or if the JPEG image is of a kind that not all
+  document viewers support (such as CMYK).
+
   @history[#:added "1.17"]
 }
 
